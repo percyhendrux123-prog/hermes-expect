@@ -1,0 +1,38 @@
+name: expect
+version: 0.3.0
+manifest_version: 2
+api_version: 1
+description: Every consequential action predicts its end state; a read-only checker compares the world to the prediction at a deadline and surfaces only the gaps (one card comment, repeats held). Off by default; shadow mode by default when on.
+author: Axiom
+license: MIT
+requires_hermes: ">=0.22.5"
+platforms: [macos, linux]
+provides_hooks:
+  - post_tool_call
+  - pre_tool_call
+  - transform_tool_result
+config_schema:
+  enabled:
+    type: boolean
+    default: false
+    description: Record expectations from tool calls. Off means the hook does nothing.
+  shadow:
+    type: boolean
+    default: true
+    description: Surprises go only to surface_card, never to the owning card.
+  surface_card:
+    type: string
+    default: ""
+    description: Kanban task id that collects surprise comments.
+  tools:
+    type: boolean
+    default: false
+    description: Register the expect / expect_status tools so agents can state their own predictions.
+  skillgate:
+    type: boolean
+    default: true
+    description: Skill-edit gate. A skill_manage edit that breaks a check that passed before is rolled back.
+  settings_path:
+    type: string
+    default: "~/.hermes/expect/settings.json"
+    description: JSON file with hosts, job probes, fuzzy model command and paths.

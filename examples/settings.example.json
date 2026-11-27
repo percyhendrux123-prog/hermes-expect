@@ -1,0 +1,26 @@
+{
+  "shadow": true,
+  "surface_card": "t_xxxxxxxx",
+  "axl_gate_dir": "~/dev/axl-gate",
+  "axl_checker": "~/dev/axl/axl.py",
+  "axl_root": "~/Desk",
+  "axl_repo_roots": ["~/dev"],
+  "fuzzy_command": null,
+  "fuzzy_agent_runs": false,
+  "fuzzy_surfaces": false,
+  "skip_jobs": [],
+  "job_probes": {
+    "0123456789ab": [{"type": "log_block", "path": "~/logs/my_job.log", "window_s": 600}]
+  },
+  "hosts": {
+    "office-mac": {
+      "ssh": "user@office-mac.local",
+      "python": "/usr/bin/python3",
+      "cron_output": "~/.hermes/cron/output",
+      "jobs": ["0123456789ab"],
+      "job_probes": {
+        "0123456789ab": [{"type": "log_block", "path": "~/logs/my_job.log", "window_s": 600}]
+      }
+    }
+  }
+}
