@@ -11,12 +11,12 @@ A plugin for [Hermes Agent](https://hermes-agent.nousresearch.com) with two part
 - **The skill-edit gate** protects the agent's own playbook. Hermes agents edit their skills
   (their written procedures) as they learn. The gate keeps an edit only if it breaks no check
   that passed before the edit. An edit that deletes or flips an established rule, or pushes a
-  skill over the size limit, is rolled back and the reason is posted.
+  skill over the size limit, is rolled back and the reason is recorded locally.
 
-Stdlib-only Python. Expect never changes anything; it only looks. The gate's only write is
-restoring a skill to its own pre-edit snapshot. Expect is off by default and runs in shadow
-mode when on. The gate is on once the plugin is enabled in Hermes; `"skillgate": false` in
-`settings.json` turns it off.
+Stdlib-only Python. Expect's probes don't retry or change the action they check; the plugin
+does write local evidence and can post a board comment. Expect is off by default and runs
+in shadow mode when on. The skill-edit gate is on once the plugin is enabled in Hermes and
+can restore a skill to its pre-edit snapshot. Set `"skillgate": false` to turn the gate off.
 
 ## Numbers so far
 
@@ -172,16 +172,33 @@ they describe real systems.
 - **Repeat-pause** holds identical cron notices after the first one. Expect does the same
   for surprises: one comment per distinct surprise; repeats are only counted.
 
-## What it reads and writes
+## Disclosures
 
-- Reads: whatever the probes name (files, SQLite files read-only, HTTP GET, `git
-  ls-remote`, `pgrep`, Hermes cron output and `jobs.json`, the kanban board read-only),
-  and over ssh only the same probe code.
-- Writes: `~/.hermes/expect/expect.db` (expectations, results, surprise counts),
-  `~/.hermes/expect/events.jsonl` (one line per check: id, kind, state, one-line summary),
-  and comments on `surface_card`. Message text is never stored; a `patch` prediction stores
-  the first line of the new text.
-- The fuzzy judge gets the text to judge on stdin and runs on your own machine.
+- **Reads and probes.** Reads settings, probe-named files and read-only SQLite databases
+  (including Messages metadata and the Kanban database), Hermes cron metadata and output, and
+  the skills it checks. The separate AXL checker, if configured, executes a local Python module
+  you point it at. Model-stated probes cannot choose an executable judge or use AXL and Git
+  probes; those checks come from templates and owner settings. Probe inputs and output can
+  contain private data; don't use secrets in probes.
+- **Network and subprocesses.** HTTP probes make GET requests to the named URLs. Git probes run
+  local `git` and may contact configured remotes using `git ls-remote`; process probes run `pgrep`.
+  Opt-in SSH checks send probe code and inputs to the configured host's Python. An optional local
+  judge command receives its input on stdin. The plugin starts no persistent background worker;
+  run the checker separately if you want scheduled checks. No built-in telemetry or credential store.
+- **Writes.** Under `~/.hermes/expect/` by default: `expect.db` stores probes and results,
+  `events.jsonl` logs checks, and `outbox.md` holds notices not posted to Kanban. Probe data and
+  notices can include evidence excerpts; patch probes retain the first line of new text. The gate
+  records decisions and pins and copies skills to snapshot/rejected directories. On regression it
+  restores the pre-edit skill and can change the tool result to report the rollback.
+- **Board comments.** The live skill gate writes only a local notice; it does not dispatch a
+  board tool, spawn Hermes, or write the board database. Only the separately scheduled checker
+  uses the documented `hermes kanban comment` CLI (argv, no shell, 60-second timeout), falling
+  back to the local outbox on failure. It does not set a comment author.
+- **Rule 9 compatibility note.** `expect/skillgate.py` imports the private
+  `tools.skill_manager_tool._find_skill` to resolve the same skill Hermes edits. It does not
+  replace or modify the resolver. If the import or call raises, it searches the local skills tree;
+  an explicit `skillgate_roots` bypasses the private resolver. Changes to Hermes's private resolver
+  or the cron/Kanban read-only data formats can affect these checks.
 
 ## Not covered
 
@@ -211,8 +228,8 @@ A skill edit is kept only if it breaks nothing that passed before (after GUARD, 
 - `transform_tool_result`: run the check set on the snapshot and on the edited skill.
   A check that passed before and fails now is a **regression**; failed before and passes now is a
   **gain**. Any regression restores the snapshot (a batch call is rolled back as a whole), moves the
-  rejected version to `skillgate/rejected/`, posts one card comment naming the broken check
-  (owning card, else `surface_card`, else `outbox.md`), and the tool result says `success: false`.
+  rejected version to `skillgate/rejected/`, records the broken check in `outbox.md`, and the
+  tool result says `success: false`.
   Gains never buy back a regression. Staged, failed or no-op calls log `no_change`. `delete` is
   not gated (the curator owns it).
 - Check set: built-ins `size_cap` (SKILL.md over 25 KB fails unless it was already over and did not

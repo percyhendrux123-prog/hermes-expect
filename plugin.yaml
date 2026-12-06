@@ -1,5 +1,5 @@
 name: expect
-version: 0.3.0
+version: 0.3.1
 manifest_version: 2
 api_version: 1
 description: Every consequential action predicts its end state; a read-only checker compares the world to the prediction at a deadline and surfaces only the gaps (one card comment, repeats held). Off by default; shadow mode by default when on.
@@ -7,6 +7,9 @@ author: Axiom
 license: MIT
 requires_hermes: ">=0.22.5"
 platforms: [macos, linux]
+provides_tools:
+  - expect
+  - expect_status
 provides_hooks:
   - post_tool_call
   - pre_tool_call

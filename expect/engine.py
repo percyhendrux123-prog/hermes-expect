@@ -6,6 +6,7 @@ import re
 import shlex
 import subprocess
 import time
+from contextlib import suppress
 from datetime import datetime
 
 from . import probes as P
@@ -51,6 +52,16 @@ def _log(cfg, **row):
     row["ts"] = round(time.time(), 3)
     with open(path, "a") as f:
         f.write(json.dumps(row, default=str) + "\n")
+
+
+def _stated_probe_allowed(spec):
+    if not isinstance(spec, dict) or not isinstance(spec.get("type"), str):
+        return False
+    kind = spec["type"]
+    # Git remote helpers and AXL modules are not safe model-selected probes.
+    return kind in P.PROBES and kind not in {"axl", "git_pushed"} and not (
+        kind == "fuzzy" and "command" in spec
+    )
 
 
 class Engine:
@@ -116,6 +127,8 @@ class Engine:
                       max_wait_s=None, fire_at=None):
         """The agent states its own prediction (the `expect` tool). fire_at: the action is scheduled;
         nothing is judged before fire_at + deadline_s."""
+        if not all(_stated_probe_allowed(probe) for probe in probes):
+            raise ValueError("invalid stated probe: Git/AXL probes are template-only and fuzzy commands come from owner settings")
         aid = "agent:" + hashlib.sha1((action + json.dumps(probes, sort_keys=True)).encode()).hexdigest()[:16]
         return self.store.add(aid, "stated", action, probes, deadline_s, source="agent", owner_task=owner_task,
                               host=host, now=now, max_wait_s=max_wait_s, fire_at=fire_at)
@@ -145,11 +158,14 @@ class Engine:
         for host, items in by_host.items():
             specs, index = [], []
             for e in items:
-                for i, p in enumerate(self._order(e["probes"])):
+                probes = e["probes"]
+                if e["source"] == "agent" and not all(_stated_probe_allowed(p) for p in probes):
+                    continue  # legacy model-written entries settle unchecked without running any probe
+                for p in self._order(probes):
                     p = self._prepare(p)
                     specs.append(p)
                     index.append(e["id"])
-            if host:
+            if host and specs:
                 try:
                     results = self.remote_runner(host, specs)
                 except Exception as exc:
@@ -312,36 +328,27 @@ def render_surprise(e, pairs):
 class KanbanSurfacer:
     """Default alert surface: a comment on a kanban card. Falls back to an outbox file."""
 
-    def __init__(self, cfg):
+    def __init__(self, cfg, *, allow_board=True):
         self.cfg = cfg
+        self.allow_board = allow_board
 
     def __call__(self, task_id, body):
-        if task_id:
-            try:
-                import sys
-                agent_dir = os.path.expanduser(self.cfg.get("hermes_agent_dir") or "~/.hermes/hermes-agent")
-                try:
-                    import hermes_cli  # noqa: F401
-                except ImportError:
-                    if os.path.isdir(agent_dir) and agent_dir not in sys.path:
-                        sys.path.append(agent_dir)
-                from hermes_cli import kanban_db as kb
-                from hermes_cli import kanban_db_connect as kbc
-                with kbc.connect_closing() as conn:
-                    kb.add_comment(conn, task_id, "expect", body)
-                return "card:" + task_id
-            except Exception as exc:
-                _log(self.cfg, event="surface_error", error=str(exc)[:200])
+        if task_id and self.allow_board:
+            # Only the standalone checker uses the scripting surface. Live
+            # hooks must not dispatch a board write outside the agent executor.
             try:
                 hermes = self.cfg.get("hermes_bin") or "hermes"
-                r = subprocess.run([hermes, "kanban", "comment", task_id, body, "--author", "expect"],
+                r = subprocess.run([hermes, "kanban", "comment", task_id, body],
                                    capture_output=True, text=True, timeout=60)
                 if r.returncode == 0:
                     return "card:" + task_id
-                _log(self.cfg, event="surface_error", error=r.stderr.strip()[-200:])
+                error = "Kanban comment returned exit %s" % r.returncode
             except Exception as exc:
-                _log(self.cfg, event="surface_error", error=str(exc)[:200])
+                error = "Kanban comment failed: %s" % type(exc).__name__
+            with suppress(OSError):
+                _log(self.cfg, event="surface_error", error=error)
         path = os.path.expanduser(os.path.join(os.path.dirname(self.cfg["events"]), "outbox.md"))
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
         with open(path, "a") as f:
             f.write(body + "\n\n---\n\n")
         return "file:" + path

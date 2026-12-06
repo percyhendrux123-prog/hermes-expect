@@ -378,7 +378,7 @@ class Gate:
         body = self._comment(rolled)
         where = None
         tid = os.environ.get("HERMES_KANBAN_TASK") or self.cfg.get("surface_card")
-        if self.surfacer and tid:
+        if self.surfacer:
             try:
                 where = self.surfacer(tid, body)
             except Exception as exc:

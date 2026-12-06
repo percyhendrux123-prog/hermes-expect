@@ -76,7 +76,7 @@ class Plugin:
             from .expect.engine import KanbanSurfacer
             from .expect.skillgate import Gate
             cfg = self._cfg()
-            self._gate = Gate(cfg, surfacer=KanbanSurfacer(cfg))
+            self._gate = Gate(cfg, surfacer=KanbanSurfacer(cfg, allow_board=False))
         return self._gate
 
     # Skill-edit gate (A687). Independent of `enabled`; off only with "skillgate": false.
