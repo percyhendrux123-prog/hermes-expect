@@ -219,6 +219,42 @@ they describe real systems.
 Stdlib only. The tests build their own SQLite files and logs in a temp directory and never
 touch a real Messages database, board or cron store.
 
+## Claude Code port (`axiom-expect`)
+
+The standalone [`claude-plugin/expect`](claude-plugin/expect/) directory is the catalog
+`git-subdir` root. Expect is off by default and uses shadow mode when first enabled. It
+never blocks, allows, rewrites, retries, or sends. See the [plugin README](claude-plugin/expect/README.md)
+for setup, coverage, and what the observer retains.
+For Claude Code, `imsg` coverage is acknowledgment capture only.
+Messages readback is `unchecked` on a live Mac: Expect skips WAL databases and databases
+with sidecars. This is not delivery verification. The Hermes plugin and its skill gate
+behave as before.
+
+## Grok Build port (`axiom-expect`)
+
+The same directory contains an opt-in local observer for `search_replace`. It shares the
+Claude port's receipt and probe code, but uses separate state. It does not check sends or
+enforce skill edits. See [Grok setup and coverage](claude-plugin/expect/GROK.md).
+
+### Port verification
+
+```sh
+python3 -W error::ResourceWarning -m unittest discover -s tests -p 'test_*_expect.py'
+claude plugin validate --strict ./claude-plugin/expect
+claude plugin validate --strict --profile directory ./claude-plugin/expect
+```
+
+The Python tests run hook launch commands from detached copies with synthetic inputs and
+state. Native validation requires the Claude CLI; never send a real message to test the port.
+If a canonical module or the license changes, refresh the vendored copies:
+
+```sh
+for file in __init__.py engine.py probes.py store.py templates.py; do
+  cp "expect/$file" "claude-plugin/expect/expect/$file"
+done
+cp LICENSE claude-plugin/expect/LICENSE
+```
+
 # Skill-edit gate
 
 A skill edit is kept only if it breaks nothing that passed before (after GUARD, see Credit above).

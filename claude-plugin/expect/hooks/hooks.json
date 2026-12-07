@@ -1,0 +1,29 @@
+{
+  "description": "Observe selected native tool calls without affecting their execution.",
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Write|Edit|Bash",
+        "hooks": [{
+          "type": "command",
+          "command": "/bin/sh",
+          "args": ["-c", "python3 -I -B \"$@\" >/dev/null 2>&1 || exit 0", "expect-hook", "${CLAUDE_PLUGIN_ROOT}/observe.py", "PreToolUse"],
+          "timeout": 3,
+          "onFailure": "continue"
+        }]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Write|Edit|Bash",
+        "hooks": [{
+          "type": "command",
+          "command": "/bin/sh",
+          "args": ["-c", "python3 -I -B \"$@\" >/dev/null 2>&1 || exit 0", "expect-hook", "${CLAUDE_PLUGIN_ROOT}/observe.py", "PostToolUse"],
+          "timeout": 3,
+          "onFailure": "continue"
+        }]
+      }
+    ]
+  }
+}

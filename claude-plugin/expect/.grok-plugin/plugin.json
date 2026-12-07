@@ -1,0 +1,9 @@
+{
+  "name": "axiom-expect",
+  "version": "0.1.0",
+  "description": "Opt-in local file outcome observer. No permission, send, or skill-edit enforcement.",
+  "author": { "name": "Deploy Axiom" },
+  "repository": "https://github.com/percyhendrux123-prog/hermes-expect",
+  "license": "MIT",
+  "hooks": "./hooks/grok.json"
+}

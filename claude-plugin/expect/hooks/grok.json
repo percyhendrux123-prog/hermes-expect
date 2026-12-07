@@ -1,0 +1,12 @@
+{
+  "hooks": {
+    "PreToolUse": [{
+      "matcher": "^search_replace$",
+      "hooks": [{"type": "command", "command": "./grok_observe.sh", "timeout": 3, "failClosed": false}]
+    }],
+    "PostToolUse": [{
+      "matcher": "^search_replace$",
+      "hooks": [{"type": "command", "command": "./grok_observe.sh", "timeout": 3, "failClosed": false}]
+    }]
+  }
+}

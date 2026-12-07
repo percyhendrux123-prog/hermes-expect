@@ -1,0 +1,17 @@
+{
+  "name": "axiom-expect",
+  "displayName": "Expect",
+  "version": "0.1.0",
+  "description": "Read-only outcome checks for selected Claude Code tool calls. Off by default; never makes permission decisions or sends anything.",
+  "author": {
+    "name": "Deploy Axiom"
+  },
+  "license": "MIT",
+  "homepage": "https://github.com/percyhendrux123-prog/hermes-expect",
+  "repository": "https://github.com/percyhendrux123-prog/hermes-expect",
+  "defaultEnabled": false,
+  "engines": {
+    "claude-code": ">=2.1.323"
+  },
+  "icon": "./.claude-plugin/icon.png"
+}
