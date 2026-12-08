@@ -19,13 +19,15 @@ import os
 import re
 import socket
 import sqlite3
+import stat
 import subprocess
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import datetime
+from pathlib import Path
 
 APPLE_EPOCH = 978307200
 
@@ -41,18 +43,135 @@ def _x(path):
     return os.path.expanduser(str(path)) if path else path
 
 
+_STATED_REQUIRED_PATH = {"sqlite": "db", "kv_key": "db", "file": "path",
+                         "cron_output": "path", "log_block": "path"}
+_STATED_PATH_OVERRIDE = {"imsg_row": "db", "imsg_since": "db", "kanban": "db",
+                         "cron_job": "jobs", "fuzzy": "cron_output"}
+
+
+def stated_path_field(spec):
+    """Key for a required path or an explicitly named override, not a trusted default."""
+    kind = spec["type"]
+    field = _STATED_PATH_OVERRIDE.get(kind)
+    return _STATED_REQUIRED_PATH.get(kind) or (field if field and spec.get(field) else None)
+
+
+def _confined_path(path, roots):
+    if not isinstance(roots, list) or not roots:
+        raise ValueError("refused: no probe_roots configured for this host")
+    if not isinstance(path, str) or not path or "\0" in path:
+        raise ValueError("refused: invalid path for probe_roots")
+    path = os.path.realpath(_x(path))
+    for root in roots:
+        if not isinstance(root, str) or "\0" in root or not os.path.isabs(_x(root)):
+            continue
+        root = os.path.realpath(_x(root))
+        if os.path.commonpath((root, path)) == root:
+            return path
+    raise ValueError("refused: path is outside probe_roots")
+
+
+@contextmanager
+def open_confined(path, roots):
+    """Open the canonical file without following links created after validation."""
+    path = _confined_path(path, roots)
+    base, *parts = Path(path).parts
+    if not parts:
+        raise ValueError("refused: model-stated path probes require regular files")
+    *dirs, name = parts
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    parent = os.open(base, flags)
+    fd = None
+    try:
+        try:
+            for directory in dirs:
+                child = os.open(directory, flags, dir_fd=parent)
+                os.close(parent)
+                parent = child
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        except FileNotFoundError:
+            yield None  # An allowed path can be checked for absence.
+            return
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError("refused: model-stated path probes require regular files")
+        yield fd, parent, name
+    finally:
+        if fd is not None:
+            os.close(fd)
+        os.close(parent)
+
+
+class _ConfinedProbe(dict):
+    """Transient open-file reference; it cannot be supplied through probe JSON."""
+
+
+def _probe_open(spec, path, mode="r", **kwargs):
+    if not isinstance(spec, _ConfinedProbe):
+        return open(_x(path), mode, **kwargs)
+    if spec.input_ref is None:
+        raise FileNotFoundError(path)
+    return open(os.dup(spec.input_ref[0]), mode, **kwargs)
+
+
+def _probe_db(spec, path):
+    if not isinstance(spec, _ConfinedProbe):
+        return _ro_connect(path)
+    if spec.input_ref is None:
+        raise FileNotFoundError(path)
+    fd, parent, name = spec.input_ref
+
+    def check_sidecars():
+        for suffix in ("-journal", "-wal", "-shm"):
+            try:
+                os.stat(name + suffix, dir_fd=parent, follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            raise ValueError("refused: model-selected SQLite needs a sidecar-free rollback database")
+
+    def stamp():
+        st = os.fstat(fd)
+        return st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+    before = stamp()
+    if before[0] > 32 * 1024 * 1024:
+        raise ValueError("refused: model-selected SQLite exceeds 32 MiB")
+    check_sidecars()
+    image = os.pread(fd, before[0], 0)
+    check_sidecars()
+    if len(image) != before[0] or before != stamp() or image[18:20] != b"\x01\x01":
+        raise ValueError("refused: model-selected SQLite needs a stable rollback database")
+    # SQLite opens only a memory DB, never the source pathname or its sidecars.
+    if not hasattr(sqlite3.Connection, "deserialize"):
+        raise ValueError("refused: this Python/SQLite cannot read a model-selected database snapshot")
+    con = sqlite3.connect(":memory:")
+    try:
+        con.deserialize(image)
+        con.execute("pragma query_only=on")
+        con.execute("pragma trusted_schema=off")
+    except BaseException:
+        con.close()
+        raise
+    return con
+
+
 def _ro_connect(path, timeout=10):
     """Open SQLite read-only. Some files refuse mode=ro (e.g. a db whose journal can't be
     opened from this process); fall back to immutable=1, which never writes either."""
     path = _x(path)
     if not os.path.exists(path):
         raise FileNotFoundError(path)
+    uri = Path(path).absolute().as_uri()  # Quote the filename, not just the SQLite options.
+    con = None
     try:
-        con = sqlite3.connect("file:" + path + "?mode=ro", uri=True, timeout=timeout)
+        con = sqlite3.connect(uri + "?mode=ro", uri=True, timeout=timeout)
         con.execute("select 1 from sqlite_master limit 1").fetchall()
         return con
-    except sqlite3.OperationalError:
-        return sqlite3.connect("file:" + path + "?immutable=1", uri=True, timeout=timeout)
+    except sqlite3.Error as exc:
+        if con is not None:
+            con.close()
+        if not isinstance(exc, sqlite3.OperationalError):
+            raise
+        return sqlite3.connect(uri + "?mode=ro&immutable=1", uri=True, timeout=timeout)
 
 
 _READ_ONLY_SQL = re.compile(r"^\s*(select|with)\b", re.I)
@@ -91,7 +210,7 @@ def probe_sqlite(spec):
     q = spec["query"]
     if not _READ_ONLY_SQL.match(q) or _WRITE_WORDS.search(q):
         return _res(None, q, error="refused: probe SQL must be a single SELECT")
-    con = _ro_connect(spec["db"])
+    con = _probe_db(spec, spec["db"])
     try:
         rows = con.execute(q, spec.get("params") or []).fetchall()
     finally:
@@ -109,7 +228,7 @@ def probe_imsg_row(spec):
     Sent = is_sent=1 and (is_delivered=1 or error=0). error alone is not failure
     (relay rows carry error=4 and still deliver); is_sent=0 after the deadline is."""
     db = spec.get("db") or "~/Library/Messages/chat.db"
-    con = _ro_connect(db)
+    con = _probe_db(spec, db)
     try:
         if spec.get("guid"):
             row = con.execute("select ROWID,is_sent,is_delivered,error from message where guid=?",
@@ -139,7 +258,7 @@ def probe_imsg_since(spec):
         q = ("select m.ROWID,m.is_sent,m.is_delivered,m.error from message m join chat_message_join j "
              "on j.message_id=m.ROWID where m.is_from_me=1 and m.date between ? and ? and j.chat_id=?")
         params.append(int(spec["chat_id"]))
-    con = _ro_connect(db)
+    con = _probe_db(spec, db)
     try:
         rows = con.execute(q, params).fetchall()
     finally:
@@ -279,12 +398,13 @@ def probe_file(spec):
     replaced it on purpose; content checks are skipped and the probe passes on existence."""
     p = _x(spec["path"])
     want_exists = spec.get("exists", True)
-    exists = os.path.exists(p)
+    confined = isinstance(spec, _ConfinedProbe)
+    exists = spec.input_ref is not None if confined else os.path.exists(p)
     if not want_exists:
         return _res(not exists, {"exists": False}, {"exists": exists})
     if not exists:
         return _res(False, {"exists": True}, {"exists": False})
-    st = os.stat(p)
+    st = os.fstat(spec.input_ref[0]) if confined else os.stat(p)
     obs = {"exists": True, "size": st.st_size, "mtime": int(st.st_mtime)}
     act = spec.get("action_ts")
     if act and spec.get("superseded_ok", True) and st.st_mtime > float(act) + 2:
@@ -293,12 +413,16 @@ def probe_file(spec):
     if spec.get("mtime_after") and st.st_mtime < float(spec["mtime_after"]):
         return _res(False, {"mtime_after": spec["mtime_after"]}, obs)
     if spec.get("sha256"):
-        h = hashlib.sha256(open(p, "rb").read()).hexdigest()
+        with _probe_open(spec, p, "rb") as f:
+            h = hashlib.sha256(f.read()).hexdigest()
         obs["sha256"] = h[:16]
         if h != spec["sha256"]:
             return _res(False, {"sha256": spec["sha256"][:16]}, obs)
     if spec.get("contains") is not None:
-        text = open(p, "r", errors="replace").read()
+        with _probe_open(spec, p, errors="replace") as f:
+            if confined:
+                f.seek(0)  # A hash check may already have read this descriptor to EOF.
+            text = f.read()
         found = spec["contains"] in text
         obs["contains"] = found
         if not found:
@@ -310,7 +434,7 @@ def probe_cron_job(spec):
     """{"job_id", "jobs": path override, "last_status": "ok", "ran_after"?: unix,
     "enabled": true}  The job exists, is enabled, and (if ran_after) has run since then with ok."""
     path = _x(spec.get("jobs") or home_path("cron", "jobs.json"))
-    with open(path) as f:
+    with _probe_open(spec, path) as f:
         d = json.load(f)
     jobs = d["jobs"] if isinstance(d, dict) else d
     job = next((j for j in jobs if j.get("id") == spec["job_id"]), None)
@@ -365,7 +489,8 @@ def probe_cron_output(spec):
     hidden: status ok/absent, but a no-agent script's output reads like a failure -> ok False
     Agent-run reports are not pattern-checked here (that's the fuzzy probe's job)."""
     p = _x(spec["path"])
-    info = parse_cron_output(open(p, errors="replace").read())
+    with _probe_open(spec, p, errors="replace") as f:
+        info = parse_cron_output(f.read())
     st = (info["status"] or "ok").lower()
     obs = {"status": info["status"] or "ok (output present)", "mode": info["mode"]}
     if any(st.startswith(w) for w in LOUD_STATUS):
@@ -396,14 +521,15 @@ def probe_log_block(spec):
     lo, hi = at - float(spec.get("before_s", 60)), at + float(spec.get("window_s", 900))
     forbid = spec.get("forbid", ["Traceback"])
     blocks, cur = [], None
-    for ln in open(p, errors="replace"):
-        m = _HDR.match(ln.rstrip("\n"))
-        if m:
-            ts = datetime.fromisoformat(m.group(1)).timestamp()
-            cur = {"ts": ts, "step": m.group(2) or "main", "rc": int(m.group(3)), "bad": []}
-            blocks.append(cur)
-        elif cur is not None and any(f in ln for f in forbid):
-            cur["bad"].append(ln.strip()[:120])
+    with _probe_open(spec, p, errors="replace") as log:
+        for ln in log:
+            m = _HDR.match(ln.rstrip("\n"))
+            if m:
+                ts = datetime.fromisoformat(m.group(1)).timestamp()
+                cur = {"ts": ts, "step": m.group(2) or "main", "rc": int(m.group(3)), "bad": []}
+                blocks.append(cur)
+            elif cur is not None and any(f in ln for f in forbid):
+                cur["bad"].append(ln.strip()[:120])
     inwin = [b for b in blocks if lo <= b["ts"] <= hi]
     if not inwin:
         return _res(False, "a log block for this run", "no block in window")
@@ -426,7 +552,7 @@ def probe_kanban(spec):
     field = spec.get("field", "status")
     if not re.match(r"^[a-z_]+$", field):
         return _res(None, field, error="bad field name")
-    con = _ro_connect(spec.get("db") or home_path("kanban.db"))
+    con = _probe_db(spec, spec.get("db") or home_path("kanban.db"))
     try:
         row = con.execute("select " + field + " from tasks where id=?", (spec["task_id"],)).fetchone()
     finally:
@@ -441,7 +567,7 @@ def probe_kv_key(spec):
     for name in (spec.get("table", "kv"), spec.get("key_col", "k")):
         if not re.match(r"^\w+$", name):
             return _res(None, name, error="bad identifier")
-    con = _ro_connect(spec["db"])
+    con = _probe_db(spec, spec["db"])
     try:
         row = con.execute("select 1 from %s where %s=?" % (spec.get("table", "kv"), spec.get("key_col", "k")),
                           (spec["key"],)).fetchone()
@@ -526,7 +652,8 @@ def probe_fuzzy(spec):
         return _res(None, spec.get("question"), "no local model configured")
     text = spec.get("text", "")
     if spec.get("cron_output"):  # read at check time so the text is never stored
-        text = parse_cron_output(open(_x(spec["cron_output"]), errors="replace").read())["body"].strip()
+        with _probe_open(spec, spec["cron_output"], errors="replace") as f:
+            text = parse_cron_output(f.read())["body"].strip()
         if not text or text.splitlines()[-1].strip() == "[SILENT]":
             return _res(True, spec["question"], "silent report")
     r = subprocess.run(cmd, input=json.dumps({"question": spec["question"], "text": text}),
@@ -577,6 +704,13 @@ def run_probe(spec):
     if fn is None:
         return _res(None, spec.get("type"), error="unknown probe type")
     try:
+        if "_probe_roots" in spec:
+            field = stated_path_field(spec)
+            if field:
+                with open_confined(spec.get(field), spec["_probe_roots"]) as ref:
+                    bound = _ConfinedProbe(spec)
+                    bound.input_ref = ref
+                    return fn(bound)
         return fn(spec)
     except Exception as e:  # a probe that can't run is itself a finding
         return _res(False, spec.get("type"), error="%s: %s" % (type(e).__name__, str(e)[:200]))

@@ -24,6 +24,7 @@ DEFAULTS = {
     "skip_jobs": [],
     "fuzzy_command": None,          # argv of a LOCAL model judge; None = fuzzy probes stay unchecked
     "http_host_allowlist": [],      # exact owner-approved exceptions to the public-address check
+    "probe_roots": [],               # no model-selected filesystem paths unless the owner opts in
     "repeat_window_s": 86400,
     "clock_skew_s": 30,             # not_before = tool-call start - this (rows can carry a slightly earlier clock)
     "recheck_min_s": 30,            # first recheck after a failed hard probe inside the window
@@ -220,11 +221,14 @@ class Engine:
         p = dict(p)
         # Attach policy from trusted provenance/settings, never from a stored probe field.
         p.pop("_http_host_allowlist", None)
+        p.pop("_probe_roots", None)
         if p.get("type") == "http" and source in {"agent", "template:terminal"}:
             p["_http_host_allowlist"] = self.cfg.get("http_host_allowlist")
         if p.get("type") == "fuzzy" and not p.get("command"):
             p["command"] = self.cfg.get("fuzzy_command")
         paths = self.cfg.get("hosts", {}).get(host, {}) if host else self.cfg
+        if source == "agent" and P.stated_path_field(p):
+            p["_probe_roots"] = paths.get("probe_roots")
         for kind, field, setting in (("kanban", "db", "kanban_db"),
                                      ("cron_job", "jobs", "jobs_path"), ("axl", "kanban", "kanban_db")):
             if p.get("type") == kind and not p.get(field):
@@ -310,7 +314,8 @@ def _norm(r):
 
 
 def _brief(spec):
-    s = {k: v for k, v in spec.items() if k not in ("note", "text", "command", "content", "_http_host_allowlist")}
+    hidden = {"note", "text", "command", "content", "_http_host_allowlist", "_probe_roots"}
+    s = {k: v for k, v in spec.items() if k not in hidden}
     return s
 
 

@@ -19,7 +19,7 @@ import re
 import shlex
 from datetime import datetime
 
-from .probes import home_path
+from .probes import home_path, open_confined
 
 DEFAULT_SKIP_PREFIXES = ("/tmp/", "/private/tmp/", "/var/folders/")
 _HEX12 = re.compile(r"\b[0-9a-f]{12}\b")
@@ -213,9 +213,15 @@ def _fire_at(job_id, result, cfg):
 def armed_send(job_id, script, result, now, cfg):
     """A job armed to send an iMessage later: judged only after it fires (pending until then)."""
     sp = _script_path(script)
+    roots = cfg.get("probe_roots")
+    roots = [home_path("scripts")] + (roots if isinstance(roots, list) else [])
     try:
-        body = open(sp, errors="replace").read() if sp else ""
-    except OSError:
+        with open_confined(sp, roots) as ref:
+            if ref is None:
+                return []
+            with open(os.dup(ref[0]), errors="replace") as source:
+                body = source.read()
+    except (OSError, ValueError):
         return []
     if not re.search(_SENDER, body) or re.search(r"\bssh\b", body):
         return []

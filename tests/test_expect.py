@@ -40,7 +40,7 @@ class Tmp(unittest.TestCase):
 
     def engine(self, **over):
         base = dict(store=self.p("x.db"), events=self.p("ev.jsonl"), cron_output=self.p("cron"),
-                    kanban_db=self.p("k.db"), skip_defaults=False)
+                    kanban_db=self.p("k.db"), skip_defaults=False, probe_roots=[self.d])
         base.update(over)
         cfg = load_config(self.p("none.json"), base)
         self.surfaced = []
@@ -601,7 +601,7 @@ class WindowTests(Tmp):
         script = self.p("s.sh")
         open(script, "w").write("imsg send --chat-id 4 --text hi\n")
         e = T.for_tool_call("cronjob_manage", {"action": "create", "script": script}, '{"job_id": "abcdefabcdef"}', 0,
-                            {"jobs_path": jobs})
+                            {"jobs_path": jobs, "probe_roots": [self.d]})
         self.assertEqual([x["kind"] for x in e], ["cron_changed", "imsg_armed"])
         self.assertEqual(e[1]["probes"][0]["chat_id"], 4)
 
