@@ -1,5 +1,5 @@
 name: expect
-version: 0.3.1
+version: 0.3.2
 manifest_version: 2
 api_version: 1
 description: Every consequential action predicts its end state; a read-only checker compares the world to the prediction at a deadline and surfaces only the gaps (one card comment, repeats held). Off by default; shadow mode by default when on.

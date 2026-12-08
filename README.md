@@ -84,8 +84,11 @@ Actions it doesn't recognise get no prediction. Silence, never a guess.
 
 ## Probe types
 
-All probes are read-only. SQLite is opened `mode=ro` (or `immutable=1` when a file refuses
-`mode=ro`), and probe SQL must be a single `SELECT`.
+Probe SQL must be a single `SELECT`. Built-in and owner-configured SQLite probes open
+the database `mode=ro` (or `immutable=1` as a fallback). SQLite may use journal or WAL
+sidecars in `mode=ro`. For model-selected paths, Expect reads a bounded in-memory snapshot
+instead. It requires a stable, sidecar-free rollback-mode database of at most 32 MiB, and
+a Python/SQLite build with `Connection.deserialize`.
 
 | Type | Checks |
 |---|---|
@@ -127,24 +130,73 @@ same. Use shadow mode to count false surprises before trusting it.
 
 ## Setup
 
-    ln -s /path/to/hermes-expect ~/.hermes/plugins/expect
+Set `PROFILE_HOME` to the home of the Hermes profile where you want to install Expect.
+Run the Hermes commands in that same profile:
+
+    ln -s /path/to/hermes-expect "$PROFILE_HOME/plugins/expect"
     hermes config set plugins.entries.expect.settings.enabled true
     hermes plugins enable expect
 
 Kanban workers and new CLI sessions load it on their next start. Sessions inside an
 already-running gateway load it only after a gateway restart.
 
-Then schedule the checker as a no-agent cron job that runs every 10 minutes:
+Then schedule the checker as a no-agent cron job on the same profile, for example every 10
+minutes. From the repo directory, run it with the Python environment that can import
+Hermes's `hermes_constants`. If starting it outside Hermes, set `HERMES_HOME` to the intended
+profile's home for that process.
 
     python3 -m expect.cli tick        # from the repo directory; prints nothing, exits 0
 
 Its first pass only records where each source is (baseline); history is never flagged.
 
-Settings live in `~/.hermes/expect/settings.json` (see `examples/settings.example.json`):
-`surface_card`, `shadow`, `hosts` (ssh target, python, cron output dir, per-job probes),
-`job_probes` (per local cron job), `fuzzy_command` (argv of a local judge, e.g.
+Settings default to `<profile-home>/plugin-data/expect/settings.json` (see
+`examples/settings.example.json`). Both the live plugin and the checker resolve the active
+home via Hermes's `get_hermes_home()`; cron metadata/output and the Kanban database
+default to that home too. To share a settings override between the plugin and checker,
+set `EXPECT_SETTINGS` for both. The plugin's `settings_path` and the checker's `--settings`
+(before the subcommand) can override it individually.
+
+Other settings include `surface_card`, `shadow`, `hosts` (SSH target, Python, cron output
+dir, per-job probes), `job_probes` (per local cron job), `fuzzy_command` (argv of a local judge, e.g.
 `contrib/mlx_judge.py`), `fuzzy_agent_runs`, `fuzzy_surfaces`, `axl_gate_dir`,
 `axl_repo_roots`, `skip_prefixes`, `skip_jobs`.
+
+### Owner settings for model-stated probes
+
+- `probe_roots`: list of narrowly scoped directories (absolute paths, or `~/…` expanded
+  on the checker host). Unset or empty refuses all model-selected paths. This covers
+  `sqlite`, `file`, `kv_key`, `cron_output`, `log_block`, and explicit path overrides
+  in `cron_job`, `kanban`, `imsg_row`, `imsg_since`, and `fuzzy`. An escape through `..`
+  or a symlink is refused after canonicalization. Existing targets must be regular files;
+  evidence is read from the opened file without reopening it by name.
+  Use `hosts.<name>.probe_roots` for SSH checks; local roots do not authorize remote reads.
+  Built-in defaults and owner-configured probes are not subject to this setting. The cron
+  arming template scans script text only under the profile's `scripts/` or an allowed root.
+- `http_host_allowlist`: default `[]`. Exact ASCII host names or IP literals (no scheme,
+  port, brackets, or wildcard; case and trailing DNS dot ignored) that the owner trusts even if DNS returns a
+  non-public address. The exception applies on local and configured SSH checkers. All
+  guarded requests, including allowlisted ones, must use HTTP(S), connect directly, and
+  cannot redirect to a different hostname. This also covers the Netlify terminal template
+  because it obtains its URL from tool output. HTTP probes supplied by the owner in
+  `job_probes` or an explicit replay fixture retain normal `urllib` behavior.
+  Guarded HTTP checks share a timeout budget across addresses and redirects; OS DNS and
+  individual response reads can still block until the resolver or socket returns.
+
+SSH checks without path overrides resolve Hermes defaults on the remote host, not the
+machine running the checker. If the remote Python cannot import `hermes_constants`, set
+`cron_output`, `jobs_path`, and/or `kanban_db` under that `hosts.<name>` entry for the inputs
+that host uses (or use explicit job probe paths). Set the remote profile deliberately;
+do not assume an SSH session inherits the local Hermes profile.
+
+### Migrating pre-0.3.2 data
+
+Expect does not read or delete the older `~/.hermes/expect/` directory automatically. To
+carry its data forward, stop the checker and plugin processes that write it. Back up that
+directory and copy its contents (including `settings.json`, `expect.db`, `events.jsonl`,
+`outbox.md`, and `skillgate/` if present) to `<profile-home>/plugin-data/expect/` for the
+profile that owns the data. Do not overwrite an existing destination or copy a shared
+ledger into multiple profiles. Review explicit paths in the copied settings and its
+settings overrides before restarting. Keep the original intact.
 
 Counts for any window:
 
@@ -158,8 +210,9 @@ Feed it recorded actions and it tells you what it would have flagged:
 
 Each line is either an explicit expectation (`action_id`, `kind`, `summary`, `probes`,
 optional `host` and `label`) or a recorded tool call (`tool`, `args`, `result`, `ts`). Replay
-uses a temporary store and never surfaces anything. Keep replay fixtures out of this repo:
-they describe real systems.
+uses a temporary store and never surfaces anything. Explicit probe specs in a replay file
+are trusted operator input and can read files or request URLs; don't replay untrusted files.
+Keep real replay fixtures out of this repo: they describe real systems.
 
 ## How it fits with neighbouring plugins
 
@@ -178,14 +231,21 @@ they describe real systems.
   (including Messages metadata and the Kanban database), Hermes cron metadata and output, and
   the skills it checks. The separate AXL checker, if configured, executes a local Python module
   you point it at. Model-stated probes cannot choose an executable judge or use AXL and Git
-  probes; those checks come from templates and owner settings. Probe inputs and output can
-  contain private data; don't use secrets in probes.
-- **Network and subprocesses.** HTTP probes make GET requests to the named URLs. Git probes run
+  probes; those checks come from templates and owner settings. For stated path probes,
+  `probe_roots` checks the canonical path at execution. This is a path policy, not an OS
+  sandbox: don't allow directories another actor can rewrite while probes are running, or
+  directories containing sensitive files. Probe inputs and output can contain private
+  data; don't use secrets in probes.
+- **Network and subprocesses.** HTTP probes make GET requests to the named URLs. For model-stated
+  and terminal-derived HTTP probes, Expect checks every DNS answer and connects only to a
+  validated address, without using proxy settings or following cross-host redirects.
+  Loopback, link-local, private, multicast, reserved, metadata and IPv4-mapped IPv6
+  addresses are refused unless the owner explicitly allows the host. Git probes run
   local `git` and may contact configured remotes using `git ls-remote`; process probes run `pgrep`.
   Opt-in SSH checks send probe code and inputs to the configured host's Python. An optional local
   judge command receives its input on stdin. The plugin starts no persistent background worker;
   run the checker separately if you want scheduled checks. No built-in telemetry or credential store.
-- **Writes.** Under `~/.hermes/expect/` by default: `expect.db` stores probes and results,
+- **Writes.** Under `<profile-home>/plugin-data/expect/` by default: `expect.db` stores probes and results,
   `events.jsonl` logs checks, and `outbox.md` holds notices not posted to Kanban. Probe data and
   notices can include evidence excerpts; patch probes retain the first line of new text. The gate
   records decisions and pins and copies skills to snapshot/rejected directories. On regression it
@@ -196,8 +256,8 @@ they describe real systems.
   back to the local outbox on failure. It does not set a comment author.
 - **Rule 9 compatibility note.** `expect/skillgate.py` imports the private
   `tools.skill_manager_tool._find_skill` to resolve the same skill Hermes edits. It does not
-  replace or modify the resolver. If the import or call raises, it searches the local skills tree;
-  an explicit `skillgate_roots` bypasses the private resolver. Changes to Hermes's private resolver
+  replace or modify the resolver. If the import or call raises, it searches the active profile's
+  skills tree; an explicit `skillgate_roots` bypasses the private resolver. Changes to Hermes's private resolver
   or the cron/Kanban read-only data formats can affect these checks.
 
 ## Not covered
@@ -227,8 +287,9 @@ never blocks, allows, rewrites, retries, or sends. See the [plugin README](claud
 for setup, coverage, and what the observer retains.
 For Claude Code, `imsg` coverage is acknowledgment capture only.
 Messages readback is `unchecked` on a live Mac: Expect skips WAL databases and databases
-with sidecars. This is not delivery verification. The Hermes plugin and its skill gate
-behave as before.
+with sidecars. This is not delivery verification. The standalone Claude and Grok observers
+keep their own state and do not expose the Hermes `expect` tool, SSH, or HTTP probes.
+Their catalog manifests use an independent release version.
 
 ## Grok Build port (`axiom-expect`)
 
@@ -260,7 +321,8 @@ cp LICENSE claude-plugin/expect/LICENSE
 A skill edit is kept only if it breaks nothing that passed before (after GUARD, see Credit above).
 
 - `pre_tool_call` on `skill_manage` (create, patch, edit, write_file, remove_file): snapshot each
-  named skill to `~/.hermes/expect/skillgate/snapshots/` (outside the skills tree; last 60 kept).
+  named skill to `<profile-home>/plugin-data/expect/skillgate/snapshots/` by default
+  (outside the skills tree; last 60 kept).
 - `transform_tool_result`: run the check set on the snapshot and on the edited skill.
   A check that passed before and fails now is a **regression**; failed before and passes now is a
   **gain**. Any regression restores the snapshot (a batch call is rolled back as a whole), moves the

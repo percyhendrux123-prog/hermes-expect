@@ -8,6 +8,8 @@
   "fuzzy_command": null,
   "fuzzy_agent_runs": false,
   "fuzzy_surfaces": false,
+  "probe_roots": [],
+  "http_host_allowlist": [],
   "skip_jobs": [],
   "job_probes": {
     "0123456789ab": [{"type": "log_block", "path": "~/logs/my_job.log", "window_s": 600}]
@@ -16,7 +18,8 @@
     "office-mac": {
       "ssh": "user@office-mac.local",
       "python": "/usr/bin/python3",
-      "cron_output": "~/.hermes/cron/output",
+      "cron_output": "~/path/to/remote-profile/cron/output",
+      "probe_roots": [],
       "jobs": ["0123456789ab"],
       "job_probes": {
         "0123456789ab": [{"type": "log_block", "path": "~/logs/my_job.log", "window_s": 600}]
