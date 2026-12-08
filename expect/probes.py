@@ -12,14 +12,19 @@ engine ships this exact source over ssh to `python3 -` on that host and runs it 
 remote probe is the same read-only code as a local one. Nothing in here writes anything.
 """
 import hashlib
+import http.client
+import ipaddress
 import json
 import os
 import re
+import socket
 import sqlite3
 import subprocess
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
+from contextlib import closing
 from datetime import datetime
 
 APPLE_EPOCH = 978307200
@@ -145,8 +150,103 @@ def probe_imsg_since(spec):
     return _res(len(rows) >= need and not bad, {"rows_at_least": need, "all_sent": True}, obs)
 
 
-def probe_http(spec):
-    """{"url", "status": 200, "contains": "..."} GET only."""
+def _http_target(url):
+    if not isinstance(url, str) or re.search(r"[\x00-\x20\x7f\\]", url):
+        raise ValueError("refused: invalid HTTP URL")
+    parts = urllib.parse.urlsplit(url)
+    host = parts.hostname
+    if parts.scheme not in ("http", "https") or not host or "%" in host or parts.username is not None:
+        raise ValueError("refused: only HTTP(S) URLs with a host and no credentials are allowed")
+    port = parts.port
+    if port == 0:
+        raise ValueError("refused: invalid HTTP port")
+    return parts, host.encode("idna").decode("ascii").lower(), port
+
+
+_PUBLIC_IPV6 = ipaddress.ip_network("2000::/3")
+_HTTP_SPECIAL_V4 = tuple(map(ipaddress.ip_network, ("192.0.0.0/24", "192.88.99.0/24")))
+_HTTP_SPECIAL_V6 = tuple(map(ipaddress.ip_network, ("2001::/23", "2002::/16", "3fff::/20")))
+
+
+def _public_http_address(address):
+    ip = ipaddress.ip_address(address)
+    if not ip.is_global or ip.is_multicast or ip.is_reserved:
+        return False
+    # Be conservative about special-purpose ranges across Python versions.
+    # IPv4-mapped addresses are outside IPv6 global unicast, regardless of
+    # the IPv4 address they encode.
+    if ip.version == 4:
+        return not any(ip in net for net in _HTTP_SPECIAL_V4)
+    return ip in _PUBLIC_IPV6 and not any(ip in net for net in _HTTP_SPECIAL_V6)
+
+
+def _http_remaining(deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("guarded HTTP probe timed out")
+    return remaining
+
+
+def _pinned_connector(answers, deadline):
+    # HTTP(S)Connection uses this TCP factory; TLS still uses the URL hostname
+    # for SNI and certificate validation. No second DNS lookup or ambient proxy.
+    def connect(_target, _timeout, _source):
+        for family, kind, proto, _, addr in answers:
+            remaining = _http_remaining(deadline)
+            sock = None
+            try:
+                sock = socket.socket(family, kind, proto)
+                sock.settimeout(remaining)
+                sock.connect(addr)
+                return sock
+            except OSError:
+                if sock is not None:
+                    sock.close()
+        raise OSError("could not connect to a validated HTTP address")
+    return connect
+
+
+def _guarded_http_get(spec):
+    url = spec["url"]
+    origin = None
+    allowed = spec["_http_host_allowlist"]
+    allowed = {h.lower().rstrip(".") for h in allowed if isinstance(h, str)} if isinstance(allowed, list) else set()
+    timeout = min(float(spec.get("timeout_s", 10)), 30)
+    if not 0 < timeout <= 30:
+        raise ValueError("refused: invalid HTTP timeout")
+    deadline = time.monotonic() + timeout
+    limit = max(0, min(int(spec.get("max_bytes", 200000)), 200000))
+    for _ in range(6):
+        parts, host, port = _http_target(url)
+        hostname = host.rstrip(".")
+        if origin is None:
+            origin = hostname
+        elif hostname != origin:
+            raise ValueError("refused: cross-host HTTP redirect")
+        tls = parts.scheme == "https"
+        port = port if port is not None else (443 if tls else 80)
+        answers = socket.getaddrinfo(host, port, socket.AF_UNSPEC, socket.SOCK_STREAM, socket.IPPROTO_TCP)
+        if not answers or (hostname not in allowed and not all(_public_http_address(a[4][0]) for a in answers)):
+            raise ValueError("refused: HTTP host did not resolve exclusively to public addresses")
+        cls = http.client.HTTPSConnection if tls else http.client.HTTPConnection
+        with closing(cls(host, port, timeout=_http_remaining(deadline))) as conn:
+            conn._create_connection = _pinned_connector(answers, deadline)
+            target = urllib.parse.urlunsplit(("", "", parts.path or "/", parts.query, ""))
+            conn.request("GET", target, headers={"User-Agent": spec.get("user_agent", "hermes-expect/0.1 (read-only probe)")})
+            with conn.getresponse() as response:
+                _http_remaining(deadline)
+                status = response.status
+                location = response.getheader("Location")
+                if status in (301, 302, 303, 307, 308) and location:
+                    url = urllib.parse.urljoin(url, location)
+                    continue
+                body = response.read(limit).decode("utf-8", "replace") if spec.get("contains") and status < 400 else ""
+                _http_remaining(deadline)
+                return status, body
+    raise ValueError("refused: too many HTTP redirects")
+
+
+def _legacy_http_get(spec):
     req = urllib.request.Request(spec["url"], method="GET",
                                  headers={"User-Agent": spec.get("user_agent", "hermes-expect/0.1 (read-only probe)")})
     status, body = None, ""
@@ -156,6 +256,13 @@ def probe_http(spec):
             body = r.read(int(spec.get("max_bytes", 200000))).decode("utf-8", "replace")
     except urllib.error.HTTPError as e:
         status = e.code
+    return status, body
+
+
+def probe_http(spec):
+    """{"url", "status": 200, "contains": "..."} GET only."""
+    getter = _guarded_http_get if "_http_host_allowlist" in spec else _legacy_http_get
+    status, body = getter(spec)
     want = int(spec.get("status", 200))
     ok = status == want
     obs = {"status": status}

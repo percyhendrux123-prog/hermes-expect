@@ -23,6 +23,7 @@ DEFAULTS = {
     "job_probes": {},               # job_id -> [probe spec], e.g. a log_block on the job's own log
     "skip_jobs": [],
     "fuzzy_command": None,          # argv of a LOCAL model judge; None = fuzzy probes stay unchecked
+    "http_host_allowlist": [],      # exact owner-approved exceptions to the public-address check
     "repeat_window_s": 86400,
     "clock_skew_s": 30,             # not_before = tool-call start - this (rows can carry a slightly earlier clock)
     "recheck_min_s": 30,            # first recheck after a failed hard probe inside the window
@@ -162,7 +163,7 @@ class Engine:
                 if e["source"] == "agent" and not all(_stated_probe_allowed(p) for p in probes):
                     continue  # legacy model-written entries settle unchecked without running any probe
                 for p in self._order(probes):
-                    p = self._prepare(p, host)
+                    p = self._prepare(p, host, source=e["source"])
                     specs.append(p)
                     index.append(e["id"])
             if host and specs:
@@ -215,8 +216,12 @@ class Engine:
         # deterministic probes first, fuzzy (local model) last
         return sorted(probes, key=lambda p: 1 if p.get("type") in P.FUZZY else 0)
 
-    def _prepare(self, p, host=None):
+    def _prepare(self, p, host=None, *, source=None):
         p = dict(p)
+        # Attach policy from trusted provenance/settings, never from a stored probe field.
+        p.pop("_http_host_allowlist", None)
+        if p.get("type") == "http" and source in {"agent", "template:terminal"}:
+            p["_http_host_allowlist"] = self.cfg.get("http_host_allowlist")
         if p.get("type") == "fuzzy" and not p.get("command"):
             p["command"] = self.cfg.get("fuzzy_command")
         paths = self.cfg.get("hosts", {}).get(host, {}) if host else self.cfg
@@ -305,7 +310,7 @@ def _norm(r):
 
 
 def _brief(spec):
-    s = {k: v for k, v in spec.items() if k not in ("note", "text", "command", "content")}
+    s = {k: v for k, v in spec.items() if k not in ("note", "text", "command", "content", "_http_host_allowlist")}
     return s
 
 
