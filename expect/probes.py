@@ -25,6 +25,13 @@ from datetime import datetime
 APPLE_EPOCH = 978307200
 
 
+def home_path(*parts):
+    # Lazy: detached ports and SSH probes with explicit paths don't need Hermes.
+    from hermes_constants import get_hermes_home
+
+    return os.path.join(get_hermes_home(), *parts)
+
+
 def _x(path):
     return os.path.expanduser(str(path)) if path else path
 
@@ -193,10 +200,11 @@ def probe_file(spec):
 
 
 def probe_cron_job(spec):
-    """{"job_id", "jobs": "~/.hermes/cron/jobs.json", "last_status": "ok", "ran_after"?: unix,
+    """{"job_id", "jobs": path override, "last_status": "ok", "ran_after"?: unix,
     "enabled": true}  The job exists, is enabled, and (if ran_after) has run since then with ok."""
-    path = _x(spec.get("jobs") or "~/.hermes/cron/jobs.json")
-    d = json.load(open(path))
+    path = _x(spec.get("jobs") or home_path("cron", "jobs.json"))
+    with open(path) as f:
+        d = json.load(f)
     jobs = d["jobs"] if isinstance(d, dict) else d
     job = next((j for j in jobs if j.get("id") == spec["job_id"]), None)
     if job is None:
@@ -311,7 +319,7 @@ def probe_kanban(spec):
     field = spec.get("field", "status")
     if not re.match(r"^[a-z_]+$", field):
         return _res(None, field, error="bad field name")
-    con = _ro_connect(spec.get("db") or "~/.hermes/kanban.db")
+    con = _ro_connect(spec.get("db") or home_path("kanban.db"))
     try:
         row = con.execute("select " + field + " from tasks where id=?", (spec["task_id"],)).fetchone()
     finally:
@@ -390,7 +398,7 @@ def probe_axl(spec):
     for sha in m:
         repos += [r for r in _repos_with_commit(sha, spec.get("repo_roots") or ["~/dev"]) if r not in repos]
     st.repos = repos
-    db = _x(spec.get("kanban") or "~/.hermes/kanban.db")
+    db = _x(spec.get("kanban") or home_path("kanban.db"))
     try:
         card = gate.read_card(db, spec["task_id"]) if spec.get("task_id") else gate.Card("unknown", None, [])
     except Exception:

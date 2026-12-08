@@ -7,6 +7,8 @@ import tempfile
 import time
 import unittest
 
+import conftest  # synthetic Hermes home for stdlib unittest
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
@@ -408,8 +410,12 @@ class ReplayCliTests(Tmp):
                                     "probes": [{"type": "imsg_row", "db": db, "guid": g}]}) + "\n")
         json.dump({}, open(self.p("s.json"), "w"))
         out = self.p("res.jsonl")
+        from pathlib import Path
+        Path(self.p("hermes_constants.py")).write_text(
+            "from pathlib import Path\ndef get_hermes_home(): return Path(%r)\n" % self.p("profile"))
         r = subprocess.run([sys.executable, "-m", "expect.cli", "--settings", self.p("s.json"), "replay", acts,
-                            "--out", out], cwd=ROOT, capture_output=True, text=True, timeout=60)
+                            "--out", out], cwd=ROOT, env=dict(os.environ, PYTHONPATH=os.path.dirname(acts)),
+                           capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 0, r.stderr)
         states = {json.loads(x)["label"]: json.loads(x)["state"] for x in open(out)}
         self.assertEqual(states, {"ok": "match", "bad": "surprise"})
@@ -495,7 +501,7 @@ class WindowTests(Tmp):
             def record_tool_call(self, *a, **kw):
                 seen.update(kw)
         pl = mod.Plugin(type("C", (), {"get_config": lambda self, k, d=None: True if k == "enabled" else d})())
-        pl._engine = Eng()
+        pl.engine = Eng
         os.environ["EXPECT_ENABLED"] = "1"
         try:
             pl.on_post_tool_call("terminal", {"command": "true"}, "{}", "c1", duration_ms=27000)

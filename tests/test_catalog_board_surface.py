@@ -1,5 +1,6 @@
 import importlib.util
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -7,6 +8,7 @@ from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock, patch
 
+from conftest import hermes_constants
 
 ROOT = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location(
@@ -62,6 +64,7 @@ class BoardSurfaceTests(unittest.TestCase):
             self.assertEqual(surfacer("t_test", "Synthetic result"), "card:t_test")
         core.kanban_db.add_comment.assert_not_called()
         child.assert_called_once_with(["test-hermes", "kanban", "comment", "t_test", "Synthetic result"],
+                                      env=dict(os.environ, HERMES_HOME=str(hermes_constants.get_hermes_home())),
                                       capture_output=True, text=True, timeout=60)
         self.assertFalse(self.outbox.exists())
 

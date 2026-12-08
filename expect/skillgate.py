@@ -11,7 +11,7 @@ Flow, per skill_manage call that creates or changes a skill:
 
 Pinned rules are strict (GUARD pins mastered rules): gains never buy back a regression.
 
-Check set = built-ins (every skill) + pins (~/.hermes/expect/skillgate/pins/<skill>.json):
+Check set = built-ins (every skill) + pins (plugin data: skillgate/pins/<skill>.json):
   size_cap      SKILL.md <= 25 KB, or (already over) did not grow      (hygiene rule 2)
   frontmatter   SKILL.md opens with --- and carries name: and description:
   refs_resolve  every references/ templates/ assets/ scripts/ path SKILL.md names exists
@@ -27,6 +27,8 @@ import os
 import re
 import shutil
 import time
+
+from .probes import home_path
 
 SIZE_CAP = 25 * 1024
 _MARK = {"never": "NEG", "don't": "NEG", "dont": "NEG", "not": "NEG", "no": "NEG", "cannot": "NEG",
@@ -48,9 +50,13 @@ _WORD = re.compile(r"[A-Za-z0-9$][A-Za-z0-9$_.%-]*[A-Za-z0-9%]|[A-Za-z0-9]")
 _GATED = ("create", "patch", "edit", "write_file", "remove_file")
 
 
+def _store_path(cfg):
+    return os.path.expanduser(cfg.get("store") or home_path("plugin-data", "expect", "expect.db"))
+
+
 def root(cfg):
     return os.path.expanduser(cfg.get("skillgate_dir") or os.path.join(os.path.dirname(
-        os.path.expanduser(cfg.get("store", "~/.hermes/expect/expect.db"))), "skillgate"))
+        _store_path(cfg)), "skillgate"))
 
 
 def _now_stamp():
@@ -89,7 +95,7 @@ def find_skill(name, cfg):
             hit = _find_skill(name)
             return str(hit["path"]) if hit else None
         except Exception:
-            roots = [os.path.join(os.environ.get("HERMES_HOME") or "~/.hermes", "skills")]
+            roots = [home_path("skills")]
     base = name.split("/")[-1]
     for r in roots:
         r = os.path.expanduser(r)
@@ -272,7 +278,7 @@ def save_pins(cfg, name, checks, note=""):
 
 def seed(cfg, name, skill_dir):
     md = _read(os.path.join(skill_dir, "SKILL.md")) or ""
-    checks = seed_rules(md) + seed_from_expect(skill_dir, cfg.get("store", "~/.hermes/expect/expect.db"))
+    checks = seed_rules(md) + seed_from_expect(skill_dir, _store_path(cfg))
     # pin only checks that pass on the current version: "previously passing" by construction
     checks = [c for c in checks if run_check(c, skill_dir)[0]]
     save_pins(cfg, name, checks, note="seeded from %s" % skill_dir)
@@ -436,7 +442,8 @@ class Gate:
                                                                for r in d["regressions"]),
                             ", ".join(d["gains"]) or "none", d.get("passed_before"), d.get("checks"),
                             d.get("passed_after")))
-        lines += ["", "Restored from snapshot; the rejected version is kept under ~/.hermes/expect/skillgate/rejected/."]
+        lines += ["", "Restored from snapshot; the rejected version is kept under `%s`."
+                  % os.path.join(root(self.cfg), "rejected")]
         return "\n".join(lines)
 
     def _prune(self, keep=60):

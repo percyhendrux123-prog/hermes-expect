@@ -11,6 +11,7 @@ import logging
 import os
 
 from .expect.engine import Engine, load_config
+from .expect.probes import home_path
 
 log = logging.getLogger(__name__)
 
@@ -48,8 +49,8 @@ STATUS_SCHEMA = {
 class Plugin:
     def __init__(self, ctx):
         self.ctx = ctx
-        self._engine = None
-        self._gate = None
+        self._engines = {}
+        self._gates = {}
 
     def _cfg(self):
         over = {}
@@ -67,17 +68,19 @@ class Plugin:
         return cfg
 
     def engine(self):
-        if self._engine is None:
-            self._engine = Engine(self._cfg())
-        return self._engine
+        home = home_path()
+        if home not in self._engines:
+            self._engines[home] = Engine(self._cfg())
+        return self._engines[home]
 
     def gate(self):
-        if self._gate is None:
+        home = home_path()
+        if home not in self._gates:
             from .expect.engine import KanbanSurfacer
             from .expect.skillgate import Gate
             cfg = self._cfg()
-            self._gate = Gate(cfg, surfacer=KanbanSurfacer(cfg, allow_board=False))
-        return self._gate
+            self._gates[home] = Gate(cfg, surfacer=KanbanSurfacer(cfg, allow_board=False))
+        return self._gates[home]
 
     # Skill-edit gate (A687). Independent of `enabled`; off only with "skillgate": false.
     def on_pre_tool_call(self, tool_name=None, args=None, **kw):

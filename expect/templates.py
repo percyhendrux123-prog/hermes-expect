@@ -19,6 +19,8 @@ import re
 import shlex
 from datetime import datetime
 
+from .probes import home_path
+
 DEFAULT_SKIP_PREFIXES = ("/tmp/", "/private/tmp/", "/var/folders/")
 _HEX12 = re.compile(r"\b[0-9a-f]{12}\b")
 
@@ -185,13 +187,14 @@ def _script_path(name):
     if not name:
         return None
     p = os.path.expanduser(name)
-    return p if os.path.isabs(p) else os.path.expanduser(os.path.join("~/.hermes/scripts", name))
+    return p if os.path.isabs(p) else home_path("scripts", p)
 
 
 def _fire_at(job_id, result, cfg):
     """Next run of a just-armed job: jobs.json next_run_at, else 'Next run: <iso>' in the output."""
     try:
-        d = json.load(open(os.path.expanduser(cfg.get("jobs_path") or "~/.hermes/cron/jobs.json")))
+        with open(os.path.expanduser(cfg.get("jobs_path") or home_path("cron", "jobs.json"))) as f:
+            d = json.load(f)
         jobs = d["jobs"] if isinstance(d, dict) else d
         j = next((x for x in jobs if x.get("id") == job_id), None)
         if j and j.get("next_run_at"):
@@ -263,7 +266,8 @@ def terminal(args, result, now, cfg):
 
 def _newest_job_for_script(script, cfg):
     try:
-        d = json.load(open(os.path.expanduser(cfg.get("jobs_path") or "~/.hermes/cron/jobs.json")))
+        with open(os.path.expanduser(cfg.get("jobs_path") or home_path("cron", "jobs.json"))) as f:
+            d = json.load(f)
         jobs = d["jobs"] if isinstance(d, dict) else d
         cands = [j for j in jobs if j.get("script") == script and j.get("enabled", True)]
         cands.sort(key=lambda j: j.get("created_at") or "")

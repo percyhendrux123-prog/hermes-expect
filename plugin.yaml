@@ -37,5 +37,5 @@ config_schema:
     description: Skill-edit gate. A skill_manage edit that breaks a check that passed before is rolled back.
   settings_path:
     type: string
-    default: "~/.hermes/expect/settings.json"
-    description: JSON file with hosts, job probes, fuzzy model command and paths.
+    default: ""
+    description: Override the settings JSON path. Empty uses EXPECT_SETTINGS or the active profile's plugin-data/expect/settings.json.

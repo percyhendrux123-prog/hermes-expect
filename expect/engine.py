@@ -14,17 +14,12 @@ from . import templates as T
 from .store import Store
 
 DEFAULTS = {
-    "store": "~/.hermes/expect/expect.db",
-    "events": "~/.hermes/expect/events.jsonl",
     "shadow": True,                 # shadow: log everything, surface only to surface_card
     "surface_card": None,           # kanban task id that collects surprise comments
-    "kanban_db": "~/.hermes/kanban.db",
-    "jobs_path": "~/.hermes/cron/jobs.json",
-    "cron_output": "~/.hermes/cron/output",
     "axl_checker": None,            # e.g. ~/dev/axl/axl.py (the AXL done-gate's checker)
     "axl_root": "~/Desk",
     "skip_prefixes": [],
-    "hosts": {},                    # name -> {"ssh": "user@host", "python": "/usr/bin/python3", "cron_output": "~/.hermes/cron/output"}
+    "hosts": {},                    # name -> ssh target, Python and optional remote path overrides
     "job_probes": {},               # job_id -> [probe spec], e.g. a log_block on the job's own log
     "skip_jobs": [],
     "fuzzy_command": None,          # argv of a LOCAL model judge; None = fuzzy probes stay unchecked
@@ -37,12 +32,17 @@ DEFAULTS = {
 
 
 def load_config(path=None, overrides=None):
-    cfg = dict(DEFAULTS)
-    path = os.path.expanduser(path or os.environ.get("EXPECT_SETTINGS") or "~/.hermes/expect/settings.json")
+    home = P.home_path()
+    data = os.path.join(home, "plugin-data", "expect")
+    cfg = dict(DEFAULTS, store=os.path.join(data, "expect.db"), events=os.path.join(data, "events.jsonl"),
+               kanban_db=os.path.join(home, "kanban.db"), jobs_path=os.path.join(home, "cron", "jobs.json"),
+               cron_output=os.path.join(home, "cron", "output"))
+    path = os.path.expanduser(path or os.environ.get("EXPECT_SETTINGS") or os.path.join(data, "settings.json"))
     if os.path.exists(path):
         with open(path) as f:
             cfg.update(json.load(f))
     cfg.update(overrides or {})
+    cfg["_hermes_home"] = home
     return cfg
 
 
@@ -162,7 +162,7 @@ class Engine:
                 if e["source"] == "agent" and not all(_stated_probe_allowed(p) for p in probes):
                     continue  # legacy model-written entries settle unchecked without running any probe
                 for p in self._order(probes):
-                    p = self._prepare(p)
+                    p = self._prepare(p, host)
                     specs.append(p)
                     index.append(e["id"])
             if host and specs:
@@ -215,16 +215,15 @@ class Engine:
         # deterministic probes first, fuzzy (local model) last
         return sorted(probes, key=lambda p: 1 if p.get("type") in P.FUZZY else 0)
 
-    def _prepare(self, p):
+    def _prepare(self, p, host=None):
         p = dict(p)
         if p.get("type") == "fuzzy" and not p.get("command"):
             p["command"] = self.cfg.get("fuzzy_command")
-        if p.get("type") == "kanban" and not p.get("db"):
-            p["db"] = self.cfg.get("kanban_db")
-        if p.get("type") == "cron_job" and not p.get("jobs"):
-            p["jobs"] = self.cfg.get("jobs_path")
-        if p.get("type") == "axl" and not p.get("kanban"):
-            p["kanban"] = self.cfg.get("kanban_db")
+        paths = self.cfg.get("hosts", {}).get(host, {}) if host else self.cfg
+        for kind, field, setting in (("kanban", "db", "kanban_db"),
+                                     ("cron_job", "jobs", "jobs_path"), ("axl", "kanban", "kanban_db")):
+            if p.get("type") == kind and not p.get(field):
+                p[field] = paths.get(setting)
         return p
 
     @staticmethod
@@ -339,6 +338,7 @@ class KanbanSurfacer:
             try:
                 hermes = self.cfg.get("hermes_bin") or "hermes"
                 r = subprocess.run([hermes, "kanban", "comment", task_id, body],
+                                   env=dict(os.environ, HERMES_HOME=self.cfg.get("_hermes_home") or P.home_path()),
                                    capture_output=True, text=True, timeout=60)
                 if r.returncode == 0:
                     return "card:" + task_id
@@ -400,7 +400,11 @@ def poll_local_cron(engine, now=None):
 
 _REMOTE_LIST = r'''
 import json, os, re, sys
-root = os.path.expanduser(%r)
+root = %r
+if not root:
+    from hermes_constants import get_hermes_home
+    root = os.path.join(get_hermes_home(), "cron", "output")
+root = os.path.abspath(os.path.expanduser(root))
 out = {}
 for job in sorted(os.listdir(root)) if os.path.isdir(root) else []:
     d = os.path.join(root, job)
@@ -408,15 +412,14 @@ for job in sorted(os.listdir(root)) if os.path.isdir(root) else []:
         fs = sorted(f for f in os.listdir(d) if re.match(r"^\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d\.md$", f))
         if fs:
             out[job] = fs[-40:]
-print(json.dumps(out))
+print(json.dumps([root, out]))
 '''
 
 
 def poll_remote_cron(engine, host, now=None):
     cfg = engine.cfg
     h = cfg["hosts"][host]
-    root = h.get("cron_output", "~/.hermes/cron/output")
-    listing = engine.ssh_list(host, _REMOTE_LIST % root)
+    root, listing = engine.ssh_list(host, _REMOTE_LIST % h.get("cron_output"))
     key = "cron:" + host
     cur = engine.store.cursor(key)
     n = 0
