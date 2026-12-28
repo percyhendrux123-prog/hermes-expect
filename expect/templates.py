@@ -20,7 +20,7 @@ import shlex
 import subprocess
 from datetime import datetime
 
-from .probes import home_path, open_confined
+from .probes import home_path, open_confined, push_address
 
 DEFAULT_SKIP_PREFIXES = ("/tmp/", "/private/tmp/", "/var/folders/")
 _HEX12 = re.compile(r"\b[0-9a-f]{12}\b")
@@ -426,6 +426,7 @@ def _git_push_specs(repo, args, output, capture):
             if remote not in names:
                 return [base]
             base["remote"] = remote
+        base["address"] = push_address(git("remote", "get-url", "--push", "--all", "--", remote))
         remote_key = "remote." + remote
         if git("config", "--bool", "--get", remote_key + ".mirror") == "true":
             return [base]

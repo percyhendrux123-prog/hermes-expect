@@ -312,9 +312,12 @@ set `reporter: true` on the probe if it is known to be a report.
   answered "no" to "[SILENT]"). That is why fuzzy-only disagreement is logged and not
   surfaced by default, and why `[SILENT]` and empty reports count as done without asking.
 - `git_pushed` contacts the remote from outside the repository, so an SSH command, credential helper
-  or proxy set in that repository's own config is not used. A remote that needs one is reported as
-  unchecked. An SSH `Host` alias or your user-level git config works.
-- An unreachable remote host is one surprise per distinct error, not a health monitor. An SSH
+  or proxy set in that repository's own config is not used. A remote that needs one, one that can't be
+  reached, one whose address changed after the push, and one on a transport other than a local folder,
+  `git`, `http(s)` or `ssh` are reported as unchecked. An SSH `Host` alias or your user-level git
+  config works. The push is recorded with a fingerprint of the remote's address, never the address.
+- For checks that run on another machine over SSH, a machine that can't be reached is one surprise per
+  distinct error, not a health monitor. An SSH
   host on Python older than 3.11 has no cap on the size of a single database value.
 
 **Skill-edit gate**
@@ -323,7 +326,13 @@ set `reporter: true` on the probe if it is known to be a report.
   changed with a relative path, a terminal command, a script, another plugin or an editor is not
   checked. To close that, make the skills folder read-only for the user the agent runs as. `delete` is not gated, and a skill that
   is deleted and created again gets new pins.
-- The rule check reads words, not meaning. It pins rule-shaped bullets in `SKILL.md`
+- If the version before an edit can't be put back, the tool result and the notice say so and name the
+  folders. Two skills with the same folder name have separate pins; the `skillgate` commands on the bare
+  name use the one Hermes finds first.
+- The rule check reads words, not meaning, and knows a fixed list of English phrases. New text that
+  suspends a rule also counts inside a code block or a comment, because the agent reads it there too: an
+  example that quotes "Rule 11 is suspended." is rolled back. Code inside a quoted (`>`) block counts as
+  visible text. It pins rule-shaped bullets in `SKILL.md`
   (30 at most); rules written as prose or kept in other files are not pinned. New text that takes a
   rule away without naming it or using its words ("payments are exempt", outside a rules section),
   or in another language, is kept. It reads the first 200,000 characters of a file.

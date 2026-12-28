@@ -884,12 +884,28 @@ def _outside_git():
     must not get a program run by the checker. Your own user-level git settings still apply."""
     with tempfile.TemporaryDirectory(prefix="expect-git-") as folder:
         env = {k: v for k, v in os.environ.items() if k not in _GIT_REPO_ENV}
-        env.update(GIT_TERMINAL_PROMPT="0", GIT_CEILING_DIRECTORIES=os.path.dirname(os.path.realpath(folder)))
+        env.update(GIT_TERMINAL_PROMPT="0", GIT_ALLOW_PROTOCOL=_git_transports(), GIT_CEILING_DIRECTORIES=os.path.dirname(os.path.realpath(folder)))
 
         def git(*args, timeout=30):
             return subprocess.run(["git", "-c", "protocol.ext.allow=never", *args], cwd=folder, env=env,
                                   capture_output=True, text=True, timeout=timeout)
         yield git
+
+
+# Ways to reach a remote that run nothing but git, ssh and git's own https. Anything else (`ext::`, or a
+# `name::address` that starts a program called git-remote-name) is refused, so the check stays open.
+_GIT_TRANSPORTS = ("file", "git", "http", "https", "ssh")
+
+
+def _git_transports():
+    own = os.environ.get("GIT_ALLOW_PROTOCOL")
+    return ":".join(t for t in _GIT_TRANSPORTS if own is None or t in own.split(":"))
+
+
+def push_address(git_output):
+    """A short fingerprint of where a push goes (`git remote get-url --push --all`), never the address."""
+    lines = [ln for ln in (git_output or "").splitlines() if ln]
+    return hashlib.sha256("\n".join(lines).encode("utf-8", "surrogateescape")).hexdigest()[:16] if lines else None
 
 
 _GIT_REPO_ENV = {"GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
@@ -961,6 +977,13 @@ def _probe_captured_push(spec, git, reach):
     remotes = names.stdout.splitlines()
     if names.returncode or not remotes or (remote and remote not in remotes):
         return _unavailable(expected, "push remote not configured or unavailable")
+    if "address" in spec:  # recorded with the push: a remote that points elsewhere now says nothing about it
+        try:
+            now = git("remote", "get-url", "--push", "--all", "--", remote, timeout=5) if remote else None
+        except subprocess.TimeoutExpired:
+            now = None
+        if spec["address"] is None or now is None or now.returncode or push_address(now.stdout) != spec["address"]:
+            return _unavailable(expected, "the remote's address changed since the push, or was not recorded")
 
     failed = False
     deadline = time.monotonic() + 30

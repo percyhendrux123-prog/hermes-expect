@@ -514,7 +514,9 @@ def run_checker(block, card, settings, db):
         self.assertEqual((stats['match'], stats['rechecked']), (1, 0), stats)
         self.assertEqual((spec['remote'], spec['ref'], spec['sha']), ('fork', 'refs/heads/ship/v4', sha))
         # A matching SHA on another remote or ref does not excuse a missing explicit target.
-        self.assertIs(P.run_probe(dict(spec, remote='origin'))['ok'], False)
+        elsewhere = {k: v for k, v in spec.items() if k != 'address'}
+        self.assertIs(P.run_probe(dict(elsewhere, remote='origin'))['ok'], False)
+        self.assertIsNone(P.run_probe(dict(spec, remote='origin'))['ok'])
         self.assertIs(P.run_probe(dict(spec, ref='refs/heads/wrong'))['ok'], False)
 
     def test_git_push_can_find_recorded_sha_on_any_remote_when_target_is_unknown(self):
@@ -541,7 +543,11 @@ def run_checker(block, card, settings, db):
         _, spec = self.record_push(repo, 'fork', 'feat/v4')
         self.assertIs(P.run_probe(spec)['ok'], True)
         self.git(repo, 'remote', 'set-url', '--push', 'fork', str(self.root / 'fork.git'))
-        self.assertIs(P.run_probe(spec)['ok'], False)
+        result = P.run_probe(spec)  # the push went somewhere else: neither right nor wrong
+        self.assertIsNone(result['ok'])
+        self.assertIn('address changed', result['error'])
+        self.assertIsNone(P.run_probe(dict(spec, address=None))['ok'])
+        self.assertNotIn('push-only', json.dumps(spec))
 
     def test_git_does_not_apply_url_rewrite_twice_to_push_endpoint(self):
         repo, _ = self.push_fixture()

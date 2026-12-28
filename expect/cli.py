@@ -131,11 +131,11 @@ def _skillgate(args):
             print("skill not found", file=sys.stderr)
             return 1
         print(json.dumps({"skill": args.skill, "pins": len(G.seed(cfg, args.skill, d)),
-                          "file": G.pins_path(cfg, args.skill)}))
+                          "file": G.pins_path(cfg, args.skill, d)}))
     elif args.sg == "pins":
-        print(json.dumps(G.load_pins(cfg, args.skill), indent=1))
+        print(json.dumps(G.load_pins(cfg, args.skill, d), indent=1))
     elif args.sg == "check":
-        checks = G.builtins() + (G.load_pins(cfg, args.skill) or [])
+        checks = G.builtins() + (G.load_pins(cfg, args.skill, d) or [])
         rows = [dict(id=c["id"], passed=G.run_check(c, d)[0], detail=G.run_check(c, d)[1]) for c in checks]
         print(json.dumps({"skill": args.skill, "dir": d, "passed": sum(1 for r in rows if r["passed"]),
                           "checks": len(rows), "failing": [r for r in rows if not r["passed"]]}, indent=1))
@@ -143,7 +143,7 @@ def _skillgate(args):
         if not args.check_id or not args.reason:
             print("unpin needs CHECK_ID and --reason", file=sys.stderr)
             return 2
-        ok = G.unpin(cfg, args.skill, args.check_id, args.reason)
+        ok = G.unpin(cfg, args.skill, args.check_id, args.reason, d)
         print(json.dumps({"unpinned": ok}))
         return 0 if ok else 1
     return 0
