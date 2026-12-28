@@ -61,6 +61,9 @@ def _stated_probe_allowed(spec):
     if not isinstance(spec, dict) or not isinstance(spec.get("type"), str):
         return False
     kind = spec["type"]
+    # A regular expression cannot be time-limited, so a model cannot supply one.
+    if isinstance(spec.get("expect"), dict) and spec["expect"].get("op") == "regex":
+        return False
     # Git remote helpers and AXL modules are not safe model-selected probes.
     return kind in P.PROBES and kind not in {"axl", "git_pushed"} and not (
         kind == "fuzzy" and "command" in spec
@@ -142,7 +145,8 @@ class Engine:
         """The agent states its own prediction (the `expect` tool). fire_at: the action is scheduled;
         nothing is judged before fire_at + deadline_s."""
         if not all(_stated_probe_allowed(probe) for probe in probes):
-            raise ValueError("invalid stated probe: Git/AXL probes are template-only and fuzzy commands come from owner settings")
+            raise ValueError("invalid stated probe: Git/AXL probes are template-only, fuzzy commands come from "
+                             "owner settings, and the regex operator is for owner settings only")
         aid = "agent:" + hashlib.sha1((action + json.dumps(probes, sort_keys=True)).encode()).hexdigest()[:16]
         return self.store.add(aid, "stated", action, probes, deadline_s, source="agent", owner_task=owner_task,
                               host=host, now=now, max_wait_s=max_wait_s, fire_at=fire_at)
@@ -316,7 +320,11 @@ class Engine:
             return False
         target = self.cfg.get("surface_card") if self.cfg.get("shadow") else (e.get("owner_task") or self.cfg.get("surface_card"))
         body = render_surprise(e, pairs)
-        where = self.surfacer(target, body)
+        try:
+            where = self.surfacer(target, body)
+        except BaseException:
+            self.store.forget_surprise(sig)  # never delivered: the next one must not count as a repeat
+            raise
         self.store.mark_surfaced(sig, where or "none")
         _log(self.cfg, event="surfaced", id=e["id"], sig=sig, to=where)
         return bool(where)

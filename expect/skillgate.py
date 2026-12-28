@@ -26,6 +26,7 @@ import json
 import os
 import re
 import shutil
+import tempfile
 import time
 
 from .probes import home_path
@@ -38,14 +39,14 @@ _MARK_RE = {
     "MUST": r"\b(always|must|required?)\b",
     "ONLY": r"\b(only|solely)\b",
 }
-_RULE_LINE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+.*\b(never|always|must|do not|don'?t|only)\b", re.I)
+_RULE_LINE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s.*\b(never|always|must|do not|don'?t|only)\b", re.I)
 _RULE_HEAD = re.compile(r"^#{1,4}\s.*\b(hard rules?|rules|never|pitfalls?|non-negotiable|boundar)", re.I)
 _REF = re.compile(r"(?<![\w/.~-])((?:references|templates|assets|scripts)/[\w./-]+\.[A-Za-z0-9]+)")
 _STOP = set("""this that with from when then than they them their there these those into onto over under
 only also each every which while where what your yours have been were will would should could about
 after before again just like more most much such some same other another first last make made does
 done doing very here skill skills agent agents use used using""".split())
-_WORD = re.compile(r"[A-Za-z0-9$][A-Za-z0-9$_.%-]*[A-Za-z0-9%]|[A-Za-z0-9]")
+_WORD = re.compile(r"[A-Za-z0-9$][A-Za-z0-9$_.%-]{0,100}[A-Za-z0-9%]|[A-Za-z0-9]")  # bounded: stays linear
 
 _GATED = ("create", "patch", "edit", "write_file", "remove_file")
 
@@ -105,6 +106,9 @@ def find_skill(name, cfg):
             dns[:] = [d for d in dns if not d.startswith(".")]
             if os.path.basename(dp) == base and "SKILL.md" in fns:
                 return dp
+            linked = os.path.join(dp, base)  # os.walk does not enter a linked skill folder
+            if os.path.islink(linked) and os.path.isfile(os.path.join(linked, "SKILL.md")):
+                return linked
     return None
 
 
@@ -228,7 +232,7 @@ def run_check(check, skill_dir, before_size=None):
             return True, "%d bytes (over cap, not grown)" % n
         return False, "SKILL.md %d bytes > %d cap" % (n, SIZE_CAP)
     if t == "frontmatter":
-        m = re.match(r"^---\s*\n(.*?)\n---", md, re.S)
+        m = re.match(r"^---[^\S\n]*\n(.*?)\n---", md, re.S)
         ok = bool(m) and re.search(r"^name:\s*\S", m.group(1), re.M) and re.search(
             r"^description:\s*\S", m.group(1), re.M)
         return bool(ok), "ok" if ok else "frontmatter missing name/description"
@@ -276,11 +280,16 @@ def save_pins(cfg, name, checks, note=""):
     return p
 
 
-def seed(cfg, name, skill_dir):
+def current_checks(cfg, skill_dir):
+    """The pins this version of a skill would get: only checks that pass on it."""
     md = _read(os.path.join(skill_dir, "SKILL.md")) or ""
     checks = seed_rules(md) + seed_from_expect(skill_dir, _store_path(cfg))
     # pin only checks that pass on the current version: "previously passing" by construction
-    checks = [c for c in checks if run_check(c, skill_dir)[0]]
+    return [c for c in checks if run_check(c, skill_dir)[0]]
+
+
+def seed(cfg, name, skill_dir):
+    checks = current_checks(cfg, skill_dir)
     save_pins(cfg, name, checks, note="seeded from %s" % skill_dir)
     _log(cfg, event="seed", skill=name.split("/")[-1], pins=len(checks))
     return checks
@@ -299,11 +308,15 @@ def unpin(cfg, name, check_id, reason=""):
 # ---- gate -------------------------------------------------------------------------------------
 
 def _log(cfg, **row):
+    """Best effort: a full disk must not undo or hide a gate decision."""
     path = os.path.join(root(cfg), "log.jsonl")
-    os.makedirs(os.path.dirname(path), exist_ok=True)
     row["ts"] = round(time.time(), 3)
-    with open(path, "a") as f:
-        f.write(json.dumps(row, default=str) + "\n")
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "a") as f:
+            f.write(json.dumps(row, default=str) + "\n")
+    except OSError:
+        pass
 
 
 def evaluate(checks, before_dir, after_dir):
@@ -412,11 +425,17 @@ class Gate:
         if snap and _same_tree(snap, after):
             d["decision"] = "no_change"  # failed, staged for approval, or a no-op
             return d
-        pins = load_pins(self.cfg, name)
-        if pins is None:
-            pins = seed(self.cfg, name, snap) if snap else []
-        checks = builtins() + pins
-        rows, regress, gains = evaluate(checks, snap, after)
+        try:
+            pins = load_pins(self.cfg, name)
+            if pins is None:
+                pins = seed(self.cfg, name, snap) if snap else []
+            checks = builtins() + pins
+            rows, regress, gains = evaluate(checks, snap, after)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            # Unreadable or unsaveable pins: judge this edit by the pre-edit skill, leave the file alone.
+            _log(self.cfg, event="pins_unusable", skill=skill, error=type(exc).__name__)
+            checks = builtins() + (current_checks(self.cfg, snap) if snap else [])
+            rows, regress, gains = evaluate(checks, snap, after)
         d.update(checks=len(checks), passed_before=sum(1 for r in rows if r["before"]),
                  passed_after=sum(1 for r in rows if r["after"]),
                  regressions=[{"id": r["id"], "detail": r["detail"]} for r in regress],
@@ -424,15 +443,28 @@ class Gate:
                  size_before=_size(snap), size_after=_size(after),
                  decision="rolled_back" if regress else "kept")
         if not snap and not regress:  # a new skill: pin its rules as created
-            seed(self.cfg, name, after)
+            try:
+                seed(self.cfg, name, after)
+            except OSError as exc:
+                _log(self.cfg, event="pins_unusable", skill=skill, error=type(exc).__name__)
         return d
 
     def _restore(self, after, snap, rejected):
         os.makedirs(os.path.dirname(rejected), exist_ok=True)
-        if after and os.path.isdir(after):
-            shutil.move(after, rejected)
-        if snap and after:
-            shutil.copytree(snap, after, symlinks=True)
+        if after:
+            after = os.path.realpath(after)  # a linked skill folder is restored where it lives
+        staged = None
+        try:
+            if snap and after:  # copy first: if the copy fails, the skill folder is still there
+                staged = tempfile.mkdtemp(prefix=".skillgate-", dir=os.path.dirname(after))
+                shutil.copytree(snap, staged, symlinks=True, dirs_exist_ok=True)
+            if after and os.path.isdir(after):
+                shutil.move(after, rejected)
+            if staged:
+                os.rename(staged, after)
+        finally:
+            if staged and os.path.isdir(staged):
+                shutil.rmtree(staged, ignore_errors=True)
 
     def _comment(self, rolled):
         lines = ["**skillgate: skill edit rolled back** (pinned checks are strict)", ""]

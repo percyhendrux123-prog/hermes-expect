@@ -60,7 +60,12 @@ class Plugin:
                 v = get(k, None)
                 if v is not None:
                     over[k] = v
-        cfg = load_config(over.get("settings_path"))
+        try:
+            cfg = load_config(over.get("settings_path"))
+        except (OSError, ValueError, TypeError) as exc:
+            # A broken settings file must not unload the plugin or switch the gate off.
+            log.warning("expect: settings file unusable, using defaults: %s", type(exc).__name__)
+            cfg = load_config(os.path.join(os.devnull, "none"))
         cfg.update({k: v for k, v in over.items() if k != "settings_path"})
         env = os.environ.get("EXPECT_ENABLED")
         if env is not None:
@@ -90,8 +95,11 @@ class Plugin:
             if self._cfg().get("skillgate", True) is False:
                 return None
             self.gate().pre(tool_name, args or {}, **kw)
-        except Exception as exc:  # the gate must never break a turn
+        except Exception as exc:  # no snapshot means no rollback, so refuse the edit
             log.warning("expect.skillgate: snapshot failed: %s", exc)
+            return {"action": "block", "message": (
+                "skillgate could not take a snapshot of this skill (%s), so the edit was not run. "
+                "Fix the cause, or set \"skillgate\": false to edit without the gate." % type(exc).__name__)}
         return None
 
     def on_transform_tool_result(self, tool_name=None, args=None, result=None, **kw):

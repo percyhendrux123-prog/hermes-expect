@@ -80,8 +80,9 @@ def patch(args, result, now, cfg):
 
 
 def _cd_prefix(cmd, workdir):
-    m = re.match(r"^\s*cd\s+([^;&|]+?)\s*(&&|;)", cmd)
-    if m:
+    # One blank then one greedy run: overlapping blank patterns here took seconds per thousand characters.
+    m = re.match(r"^\s*cd\s([^;&|]*)(?:&&|;)", cmd)
+    if m and m.group(1).strip():
         return os.path.expanduser(m.group(1).strip().strip("'\""))
     return workdir
 

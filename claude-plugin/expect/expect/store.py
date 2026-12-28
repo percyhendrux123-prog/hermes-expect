@@ -163,6 +163,11 @@ class Store:
             return 1
 
     @_locked
+    def forget_surprise(self, sig):
+        with self.con:
+            self.con.execute("delete from surprises where sig=?", (sig,))
+
+    @_locked
     def mark_surfaced(self, sig, where):
         with self.con:
             self.con.execute("update surprises set surfaced_to=?, surfaced_at=? where sig=?", (where, time.time(), sig))

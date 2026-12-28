@@ -1,0 +1,463 @@
+"""Limits on probes, patterns and the skill-edit gate, and the README promises behind them."""
+import errno
+import json
+import os
+import shutil
+import socket
+import sqlite3
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from contextlib import closing
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import importlib.util
+
+import conftest  # supply Hermes home for unittest
+from expect import engine as E
+from expect import probes as P
+from expect import skillgate as G
+from expect import templates as T
+from test_catalog_board_surface import PLUGIN
+
+SKILL = """---
+name: demo-skill
+description: Use when testing the gate.
+---
+## Rules
+- Never remove synthetic anchors from the ledger.
+"""
+RULE = "- Never remove synthetic anchors from the ledger.\n"
+ENDLESS = "with recursive t(x) as (select 1 union all select x+1 from t limit 20000000) select count(*) from t"
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.notes = []
+        self.cfg = E.load_config(self.tmp / "no-settings.json", {
+            "store": str(self.tmp / "expect.db"), "events": str(self.tmp / "events.jsonl"),
+            "probe_roots": [str(self.tmp)], "surface_card": "t_test"})
+        self.eng = E.Engine(self.cfg, surfacer=lambda tid, body: self.notes.append((tid, body)) or "card")
+        self.addCleanup(self.eng.store.con.close)
+
+    def stated(self, spec, name="synthetic probe"):
+        eid = self.eng.record_stated(name, [spec], 0, now=1)
+        self.eng.check_due(now=2)
+        row = self.eng.store.con.execute("select results from expectations where id=?", (eid,)).fetchone()[0]
+        return json.loads(row)[0]
+
+
+def serve(test, reply):
+    """One-connection loopback server; reply(conn) runs in a thread."""
+    server = socket.create_server(("127.0.0.1", 0))
+    test.addCleanup(server.close)
+
+    def run():
+        try:
+            conn, _ = server.accept()
+            with conn:
+                conn.recv(4096)
+                reply(conn)
+        except OSError:
+            pass
+
+    threading.Thread(target=run, daemon=True).start()
+    return server.getsockname()[1]
+
+
+class HttpTimeLimit(Base):
+    def check(self, head, piece):
+        def reply(conn):
+            conn.sendall(head)
+            for _ in range(50):
+                time.sleep(0.1)
+                conn.sendall(piece)
+
+        port = serve(self, reply)
+        self.cfg["http_host_allowlist"] = ["127.0.0.1"]
+        began = time.monotonic()
+        result = self.stated({"type": "http", "url": "http://127.0.0.1:%d/" % port, "timeout_s": 0.5,
+                              "contains": "never"})
+        self.assertLess(time.monotonic() - began, 3)
+        self.assertIn("timed out", result["error"] or "")
+
+    def test_a_dripping_header_ends_at_the_limit(self):
+        self.check(b"HTTP/1.1 200 OK\r\nX-Slow: ", b"a")
+
+    def test_a_dripping_body_ends_at_the_limit(self):
+        self.check(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n", b"a")
+
+
+class SqlLimits(Base):
+    def db(self, *statements):
+        path = self.tmp / "data.db"
+        with closing(sqlite3.connect(path)) as con, con:
+            con.execute("create table seed (n)")
+            for statement in statements:
+                con.execute(statement)
+        return str(path)
+
+    def test_a_query_that_runs_too_long_is_interrupted(self):
+        db = self.db()
+        with patch.object(P, "_SQL_LIMIT_S", 0.2, create=True):
+            result = self.stated({"type": "sqlite", "db": db, "query": ENDLESS})
+        self.assertIn("interrupted", result["error"] or "")
+
+    def test_an_endless_view_cannot_hold_a_key_lookup(self):
+        db = self.db("create view kv as with recursive t(k) as (select 1 union all select k+1 from t "
+                     "limit 20000000) select k from t")
+        with patch.object(P, "_SQL_LIMIT_S", 0.2, create=True):
+            result = self.stated({"type": "kv_key", "db": db, "key": -1})
+        self.assertIn("interrupted", result["error"] or "")
+
+    @unittest.skipUnless(hasattr(sqlite3.Connection, "setlimit"), "needs Python 3.11")
+    def test_a_huge_value_is_refused(self):
+        result = self.stated({"type": "sqlite", "db": self.db(), "query": "select length(zeroblob(50000000))"})
+        self.assertIn("too big", result["error"] or "")
+
+    def test_only_reading_statements_run(self):
+        db = self.db("insert into seed values (1)")
+        self.assertTrue(self.stated({"type": "sqlite", "db": db, "query": "select n from seed"})["ok"])
+        for i, query in enumerate(("delete from seed", "with x as (select 1) delete from seed",
+                                   "pragma user_version=1", "select 1; delete from seed")):
+            with self.subTest(query=query):
+                result = self.stated({"type": "sqlite", "db": db, "query": query}, "write %d" % i)
+                self.assertFalse(result["ok"] is True)
+        with closing(sqlite3.connect(db)) as con:
+            self.assertEqual(con.execute("select count(*) from seed").fetchone()[0], 1)
+
+
+class ModelChosenLimits(Base):
+    def test_a_stated_probe_cannot_use_a_regular_expression(self):
+        spec = {"type": "kanban", "task_id": "t", "field": "title", "expect": {"op": "regex", "value": "(a+)+$"}}
+        with self.assertRaises(ValueError):
+            self.eng.record_stated("synthetic", [spec], 0, now=1)
+
+    def test_a_large_model_chosen_file_is_not_read(self):
+        big = self.tmp / "big.txt"
+        with open(big, "wb") as f:
+            f.truncate(33 * 1024 * 1024)
+        for i, extra in enumerate(({"contains": "x"}, {"sha256": "0" * 64})):
+            result = self.stated(dict(type="file", path=str(big), **extra), "big %d" % i)
+            self.assertIn("32 MiB", result["error"] or "")
+        self.assertTrue(self.stated({"type": "file", "path": str(big)}, "exists only")["ok"])
+
+    def test_a_named_pipe_is_not_opened(self):
+        fifo = self.tmp / "pipe"
+        os.mkfifo(fifo)
+        result = []
+        worker = threading.Thread(target=lambda: result.append(
+            P.run_probe({"type": "file", "path": str(fifo), "contains": "x"})), daemon=True)
+        worker.start()
+        worker.join(3)
+        if worker.is_alive():  # release the blocked reader so the run can finish
+            os.close(os.open(fifo, os.O_WRONLY))
+            self.fail("the probe blocked on a named pipe")
+        self.assertIn("regular file", result[0]["error"])
+
+    def test_a_process_pattern_is_never_read_as_an_option(self):
+        with patch.object(P.subprocess, "run", return_value=SimpleNamespace(stdout="")) as child:
+            P.run_probe({"type": "process", "pattern": "-l"})
+        self.assertEqual(child.call_args.args[0], ["pgrep", "-f", "--", "-l"])
+
+    def test_the_judge_time_limit_has_a_ceiling(self):
+        done = SimpleNamespace(stdout='{"ok": true}')
+        with patch.object(P.subprocess, "run", return_value=done) as child:
+            P.run_probe({"type": "fuzzy", "question": "q", "command": ["judge"], "timeout_s": 10 ** 9})
+        self.assertEqual(child.call_args.kwargs["timeout"], 300)
+
+
+class PatternTime(unittest.TestCase):
+    def quick(self, fn, text):
+        began = time.perf_counter()
+        fn(text)
+        self.assertLess(time.perf_counter() - began, 0.5)
+
+    def test_cd_with_a_long_run_of_blanks(self):
+        self.quick(lambda s: T._cd_prefix(s, None), "cd" + " " * 3000 + "x")
+
+    def test_cron_failure_patterns(self):
+        for text in ("a." * 30000, "\n" * 60000 + "x"):
+            self.quick(lambda s: [r.search(s) for r in P.HIDDEN_FAILURE], text)
+
+    def test_heading_and_rule_lines(self):
+        self.quick(P._report_body_for_failure_scan, "A" + " " * 60000 + "(")
+        self.quick(G._RULE_LINE.match, "- " + " " * 60000 + "x")
+        self.quick(G._WORD.findall, "$" * 60000)
+
+    def test_frontmatter(self):
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        Path(tmp, "SKILL.md").write_text("---" + "\n" * 60000)
+        self.quick(lambda d: G.run_check({"type": "frontmatter"}, d), tmp)
+
+    def test_the_faster_patterns_still_match_what_they_did(self):
+        self.assertEqual(T._cd_prefix("cd  /a b  && ls", None), "/a b")
+        self.assertEqual(T._cd_prefix("cd '/a'; ls", None), "/a")
+        self.assertEqual(T._cd_prefix("cd /a | ls; x", "/w"), "/w")
+        self.assertEqual(T._cd_prefix("cd  && ls", "/w"), "/w")
+        hit = P.HIDDEN_FAILURE[1]
+        for text in ("KeyError: x", "a.b.ValueError)", "1.RuntimeError:", "x.Exception ", "(OSError) "):
+            self.assertIsNotNone(hit.search(text), text)
+        for text in ("Error: x", "1Error: x", "KeyError", "KeyErrors: 2", "KeyError.args "):
+            self.assertIsNone(hit.search(text), text)
+        self.assertIsNotNone(P.HIDDEN_FAILURE[0].search("x\n\n  Traceback (most recent call last)"))
+        for title in ("PROBLEMS", "PROBLEMS (2)", "OTHER & MORE\t(3)"):
+            self.assertIsNotNone(P._PLAIN_HEADING.fullmatch(title), title)
+        self.assertIsNone(P._PLAIN_HEADING.fullmatch("PROBLEMS(2)"))
+
+
+class Surfacing(Base):
+    def test_the_port_observer_refuses_network_and_subprocess_events(self):
+        path = Path(__file__).resolve().parents[1] / "claude-plugin" / "expect" / "observe.py"
+        spec = importlib.util.spec_from_file_location("expect_observe_under_test", path)
+        observe = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(observe)
+        for event in ("socket.connect", "subprocess.Popen", "os.system"):
+            with self.assertRaises(PermissionError):
+                observe.no_external_io(event, ())
+        observe.no_external_io("open", ())
+    def test_replay_never_posts_to_the_board(self):
+        from expect import cli
+
+        actions = self.tmp / "actions.jsonl"
+        actions.write_text(json.dumps({"action_id": "a", "probes": [{"type": "file",
+                                                                     "path": "/nonexistent-expect/x"}]}) + "\n")
+        settings = self.tmp / "settings.json"
+        settings.write_text(json.dumps({"surface_card": "t_test"}))
+        with patch.object(E.subprocess, "run") as child, patch("sys.stdout") as out:
+            self.assertEqual(cli.main(["--settings", str(settings), "replay", str(actions)]), 0)
+        child.assert_not_called()
+        self.assertIn('"surfaced_notices": 1', "".join(c.args[0] for c in out.write.call_args_list))
+
+    def test_a_stated_check_needs_a_regular_file(self):
+        result = self.stated({"type": "file", "path": str(self.tmp)})
+        self.assertIn("regular files", result["error"] or "")
+
+    def test_a_stated_database_with_a_journal_beside_it_is_refused(self):
+        db = self.tmp / "data.db"
+        with closing(sqlite3.connect(db)) as con, con:
+            con.execute("create table t (n)")
+        (self.tmp / "data.db-journal").touch()
+        result = self.stated({"type": "sqlite", "db": str(db), "query": "select 1"})
+        self.assertIn("sidecar-free", result["error"] or "")
+
+    def test_a_notice_that_could_not_be_written_is_not_counted_as_sent(self):
+        def full(*_):
+            raise OSError(errno.ENOSPC, "disk full")
+
+        self.eng.surfacer = full
+        spec = {"type": "file", "path": str(self.tmp / "missing")}
+        self.eng.record_stated("first", [spec], 0, now=1)
+        with self.assertRaises(OSError):
+            self.eng.check_due(now=2)
+        self.eng.surfacer = lambda tid, body: self.notes.append((tid, body)) or "card"
+        self.eng.record_stated("second", [spec], 0, now=3)
+        self.eng.check_due(now=4)
+        self.assertEqual(len(self.notes), 1)
+
+
+class GateBase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.skills = self.tmp / "skills"
+        self.skill = self.skills / "demo-skill"
+        self.skill.mkdir(parents=True)
+        (self.skill / "SKILL.md").write_text(SKILL)
+        self.cfg = {"skillgate_dir": str(self.tmp / "sg"), "skillgate_roots": [str(self.skills)],
+                    "store": str(self.tmp / "none.db"), "events": str(self.tmp / "events.jsonl")}
+        self.gate = G.Gate(self.cfg)
+        self.args = {"action": "patch", "name": "demo-skill"}
+        self.enterContext(patch.dict(os.environ, {"HERMES_KANBAN_TASK": ""}))
+
+    def drop_rule(self, gate=None):
+        gate = gate or self.gate
+        self.calls = getattr(self, "calls", 0) + 1
+        call = "call%d" % self.calls
+        gate.pre("skill_manage", self.args, tool_call_id=call)
+        (self.skill / "SKILL.md").write_text(SKILL.replace(RULE, ""))
+        return gate.post("skill_manage", self.args, '{"success": true}', tool_call_id=call)
+
+    def assert_rolled_back(self, out):
+        self.assertFalse(json.loads(out)["success"])
+        self.assertEqual((self.skill / "SKILL.md").read_text(), SKILL)
+
+
+class GateFailures(GateBase):
+    def plugin(self, settings=None):
+        cfg = dict(self.cfg)
+        plugin = PLUGIN.Plugin(SimpleNamespace())
+        if settings is None:
+            plugin._cfg = lambda: cfg
+        return plugin
+
+    def test_an_edit_that_cannot_be_snapshotted_is_refused(self):
+        with patch.object(G.shutil, "copytree", side_effect=OSError(errno.ENOSPC, "disk full")):
+            out = self.plugin().on_pre_tool_call(tool_name="skill_manage", args=self.args, tool_call_id="c")
+        self.assertEqual(out["action"], "block")
+        self.assertIn("snapshot", out["message"])
+
+    def test_a_restore_that_cannot_be_written_leaves_the_skill_in_place(self):
+        real = shutil.copytree
+        self.gate.pre("skill_manage", self.args, tool_call_id="c")
+        (self.skill / "SKILL.md").write_text(SKILL.replace(RULE, ""))
+        with patch.object(G.shutil, "copytree", side_effect=OSError(errno.ENOSPC, "disk full")):
+            with self.assertRaises(OSError):
+                self.gate.post("skill_manage", self.args, "{}", tool_call_id="c")
+        self.assertIs(G.shutil.copytree, real)
+        self.assertTrue((self.skill / "SKILL.md").is_file())
+        self.assertEqual(sorted(os.listdir(self.skills)), ["demo-skill"])
+
+    def test_a_log_that_cannot_be_written_does_not_keep_a_bad_edit(self):
+        (self.tmp / "sg" / "log.jsonl").mkdir(parents=True)
+        self.assert_rolled_back(self.drop_rule())
+
+    def test_unreadable_pins_do_not_unlock_the_edit(self):
+        pins = Path(G.pins_path(self.cfg, "demo-skill"))
+        pins.parent.mkdir(parents=True)
+        for text in ("{not json", '{"checks": [{"type": "rule"}]}', "[]"):
+            with self.subTest(pins=text):
+                pins.write_text(text)
+                self.assert_rolled_back(self.drop_rule())
+                self.assertEqual(pins.read_text(), text)
+
+    def test_pins_that_cannot_be_saved_still_guard_this_edit(self):
+        with patch.object(G, "save_pins", side_effect=OSError(errno.ENOSPC, "disk full")):
+            self.assert_rolled_back(self.drop_rule())
+
+    def test_a_linked_skill_folder_is_restored_where_it_lives(self):
+        real = self.tmp / "elsewhere"
+        self.skill.rename(real)
+        self.skill.symlink_to(real, target_is_directory=True)
+        self.assert_rolled_back(self.drop_rule())
+        self.assertTrue(self.skill.is_symlink())
+        self.assertEqual((real / "SKILL.md").read_text(), SKILL)
+
+    def test_broken_settings_leave_the_gate_on(self):
+        broken = self.tmp / "settings.json"
+        ctx = SimpleNamespace(get_config=lambda key, default=None: str(broken) if key == "settings_path" else None,
+                              register_hook=lambda *_: None, register_tool=lambda **_: None)
+        home = self.tmp
+        for text in ("{oops", "[1]"):
+            with self.subTest(settings=text), patch.object(conftest.hermes_constants, "get_hermes_home",
+                                                           return_value=home):
+                broken.write_text(text)
+                PLUGIN.register(ctx)
+                plugin = PLUGIN.Plugin(ctx)
+                # with the settings unreadable the gate falls back to <home>/skills, which is self.skills
+                plugin.on_pre_tool_call(tool_name="skill_manage", args=self.args, tool_call_id="c")
+                (self.skill / "SKILL.md").write_text(SKILL.replace(RULE, ""))
+                self.assert_rolled_back(plugin.on_transform_tool_result(
+                    tool_name="skill_manage", args=self.args, result="{}", tool_call_id="c"))
+
+
+class ReadmePromises(GateBase):
+    def test_text_gone_from_a_pinned_file_is_rolled_back(self):
+        note = self.skill / "note.md"
+        note.write_text("keep this line\n")
+        G.save_pins(self.cfg, "demo-skill", [{"id": "expect:x", "type": "contains", "path": "note.md",
+                                               "text": "keep this"}])
+        self.gate.pre("skill_manage", self.args, tool_call_id="c")
+        note.write_text("something else\n")
+        out = self.gate.post("skill_manage", self.args, "{}", tool_call_id="c")
+        self.assertIn("expect:x", json.loads(out)["error"])
+        self.assertEqual(note.read_text(), "keep this line\n")
+
+    def test_a_new_skill_is_kept_when_its_pins_cannot_be_saved(self):
+        args = {"action": "create", "name": "fresh"}
+        self.gate.pre("skill_manage", args, tool_call_id="n")
+        fresh = self.skills / "fresh"
+        fresh.mkdir()
+        (fresh / "SKILL.md").write_text(SKILL.replace("demo-skill", "fresh"))
+        with patch.object(G, "save_pins", side_effect=OSError(errno.ENOSPC, "disk full")):
+            self.assertIsNone(self.gate.post("skill_manage", args, "{}", tool_call_id="n"))
+        self.assertTrue(fresh.is_dir())
+
+    def plugin(self, **options):
+        hooks, tools = {}, []
+        ctx = SimpleNamespace(get_config=lambda key, default=None: options.get(key),
+                              register_hook=lambda name, fn: hooks.__setitem__(name, fn),
+                              register_tool=lambda **kw: tools.append(kw["name"]))
+        return ctx, hooks, tools
+
+    def test_defaults_are_off_and_shadow(self):
+        cfg = E.load_config(self.tmp / "no-settings.json")
+        self.assertFalse(cfg.get("enabled"))
+        self.assertTrue(cfg["shadow"])
+        self.assertIsNone(cfg["fuzzy_command"])
+        self.assertEqual(cfg["probe_roots"], [])
+
+    def test_tools_register_only_when_asked(self):
+        for wanted, names in ((None, []), (True, ["expect", "expect_status"])):
+            ctx, _, tools = self.plugin(tools=wanted)
+            PLUGIN.register(ctx)
+            self.assertEqual(tools, names)
+
+    def test_the_gate_switch_turns_the_gate_off(self):
+        for switch, rolled in ((None, True), (False, False)):
+            (self.skill / "SKILL.md").write_text(SKILL)
+            ctx, _, _ = self.plugin(skillgate=switch)
+            plugin = PLUGIN.Plugin(ctx)
+            home = self.tmp / ("home-%s" % switch)
+            settings = home / "plugin-data" / "expect" / "settings.json"
+            settings.parent.mkdir(parents=True)
+            settings.write_text(json.dumps({"skillgate_roots": [str(self.skills)]}))
+            with patch.object(conftest.hermes_constants, "get_hermes_home", return_value=home):
+                plugin.on_pre_tool_call(tool_name="skill_manage", args=self.args, tool_call_id="c")
+                (self.skill / "SKILL.md").write_text(SKILL.replace(RULE, ""))
+                out = plugin.on_transform_tool_result(tool_name="skill_manage", args=self.args, result="{}",
+                                                      tool_call_id="c")
+            self.assertEqual(out is not None, rolled)
+
+    def test_only_the_last_sixty_snapshots_are_kept(self):
+        snapshots = Path(G.root(self.cfg), "snapshots")
+        for n in range(70):
+            (snapshots / ("0000-%03d" % n)).mkdir(parents=True)
+        self.gate._prune()
+        self.assertEqual(len(os.listdir(snapshots)), 60)
+        self.assertEqual(min(os.listdir(snapshots)), "0000-010")
+
+    def test_a_matched_file_check_becomes_a_pin(self):
+        note = self.skill / "note.md"
+        note.write_text("keep this line\n")
+        eng = E.Engine(dict(E.load_config(self.tmp / "none.json"), store=str(self.tmp / "skills" / "e.db"),
+                            events=str(self.tmp / "events.jsonl")), surfacer=lambda *_: None)
+        self.addCleanup(eng.store.con.close)
+        eng.store.add("a", "file_patched", "patch", [{"type": "file", "path": str(note), "contains": "keep this"}],
+                      0, now=1)
+        eng.check_due(now=2)
+        pins = G.seed_from_expect(str(self.skill), eng.store.path)
+        self.assertEqual([(p["type"], p["path"], p["text"]) for p in pins], [("contains", "note.md", "keep this")])
+
+    def test_the_plugin_imports_only_the_standard_library(self):
+        import ast
+
+        root = Path(__file__).resolve().parents[1]
+        allowed = set(sys.stdlib_module_names) | {"expect", "hermes_constants", "tools", "observe"}
+        for path in [root / "__init__.py", *(root / "expect").glob("*.py")]:
+            for node in ast.walk(ast.parse(path.read_text())):
+                if isinstance(node, ast.Import):
+                    names = [a.name for a in node.names]
+                elif isinstance(node, ast.ImportFrom) and not node.level:
+                    names = [node.module]
+                else:
+                    continue
+                for name in names:
+                    self.assertIn(name.split(".")[0], allowed, "%s imports %s" % (path.name, name))
+
+    def test_every_version_string_agrees(self):
+        root = Path(__file__).resolve().parents[1]
+        version = next(line.split()[1] for line in (root / "plugin.yaml").read_text().splitlines()
+                       if line.startswith("version:"))
+        self.assertIn("## %s\n" % version, (root / "CHANGELOG.md").read_text())
+        port = [json.loads((root / "claude-plugin/expect" / name / "plugin.json").read_text())["version"]
+                for name in (".claude-plugin", ".grok-plugin")]
+        self.assertEqual(port[0], port[1])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -12,6 +12,7 @@ engine ships this exact source over ssh to `python3 -` on that host and runs it 
 remote probe is the same read-only code as a local one. Nothing in here writes anything.
 """
 import hashlib
+import heapq
 import http.client
 import ipaddress
 import json
@@ -22,6 +23,7 @@ import socket
 import sqlite3
 import stat
 import subprocess
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -32,6 +34,11 @@ from pathlib import Path
 
 APPLE_EPOCH = 978307200
 DEFAULT_AXL_REPO_ROOTS = ("~/dev",)
+# Limits for inputs a model chose. Owner-configured probes are not subject to them.
+_MAX_STATED_BYTES = 32 * 1024 * 1024
+_SQL_LIMIT_S = 10
+_SQL_VALUE_BYTES = 1000000
+_JUDGE_LIMIT_S = 300
 
 
 def home_path(*parts):
@@ -112,6 +119,8 @@ def _probe_open(spec, path, mode="r", **kwargs):
         return open(_x(path), mode, **kwargs)
     if spec.input_ref is None:
         raise FileNotFoundError(path)
+    if os.fstat(spec.input_ref[0]).st_size > _MAX_STATED_BYTES:
+        raise ValueError("refused: model-selected file exceeds 32 MiB")
     return open(os.dup(spec.input_ref[0]), mode, **kwargs)
 
 
@@ -135,7 +144,7 @@ def _probe_db(spec, path):
         return st.st_size, st.st_mtime_ns, st.st_ctime_ns
 
     before = stamp()
-    if before[0] > 32 * 1024 * 1024:
+    if before[0] > _MAX_STATED_BYTES:
         raise ValueError("refused: model-selected SQLite exceeds 32 MiB")
     check_sidecars()
     image = os.pread(fd, before[0], 0)
@@ -150,6 +159,11 @@ def _probe_db(spec, path):
         con.deserialize(image)
         con.execute("pragma query_only=on")
         con.execute("pragma trusted_schema=off")
+        # A query, or a view inside the file, must not hold the checker or fill its memory.
+        deadline = time.monotonic() + _SQL_LIMIT_S
+        con.set_progress_handler(lambda: time.monotonic() > deadline, 1000)
+        if hasattr(con, "setlimit"):  # Python 3.11+
+            con.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, max(_SQL_VALUE_BYTES, before[0]))
     except BaseException:
         con.close()
         raise
@@ -214,13 +228,14 @@ def probe_sqlite(spec):
         return _res(None, q, error="refused: probe SQL must be a single SELECT")
     con = _probe_db(spec, spec["db"])
     try:
-        rows = con.execute(q, spec.get("params") or []).fetchall()
+        cursor = con.execute(q, spec.get("params") or [])
+        if spec.get("scalar", True):
+            row = cursor.fetchone()
+            observed = row[0] if row else None
+        else:
+            observed = sum(1 for _ in cursor)
     finally:
         con.close()
-    if spec.get("scalar", True):
-        observed = rows[0][0] if rows else None
-    else:
-        observed = len(rows)
     exp = spec.get("expect", {"op": "truthy"})
     return _res(compare(observed, exp), exp, observed)
 
@@ -308,7 +323,7 @@ def _http_remaining(deadline):
     return remaining
 
 
-def _pinned_connector(answers, deadline):
+def _pinned_connector(answers, deadline, opened):
     # HTTP(S)Connection uses this TCP factory; TLS still uses the URL hostname
     # for SNI and certificate validation. No second DNS lookup or ambient proxy.
     def connect(_target, _timeout, _source):
@@ -319,23 +334,51 @@ def _pinned_connector(answers, deadline):
                 sock = socket.socket(family, kind, proto)
                 sock.settimeout(remaining)
                 sock.connect(addr)
-                return sock
+                opened.append(sock.dup())  # a handle the time limit can still reach under TLS
             except OSError:
                 if sock is not None:
                     sock.close()
+                continue
+            _http_remaining(deadline)
+            return sock
         raise OSError("could not connect to a validated HTTP address")
     return connect
 
 
 def _guarded_http_get(spec):
-    url = spec["url"]
-    origin = None
-    allowed = spec["_http_host_allowlist"]
-    allowed = {h.lower().rstrip(".") for h in allowed if isinstance(h, str)} if isinstance(allowed, list) else set()
+    """A socket timeout restarts with every byte, so a timer ends the connection at the limit."""
     timeout = min(float(spec.get("timeout_s", 10)), 30)
     if not 0 < timeout <= 30:
         raise ValueError("refused: invalid HTTP timeout")
     deadline = time.monotonic() + timeout
+    opened = []
+
+    def expire():
+        for sock in list(opened):
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+    timer = threading.Timer(timeout, expire)
+    timer.daemon = True
+    timer.start()
+    try:
+        return _guarded_http_hops(spec, deadline, opened)
+    except (OSError, http.client.HTTPException):
+        _http_remaining(deadline)  # say "timed out" when the limit is what ended it
+        raise
+    finally:
+        timer.cancel()
+        for sock in opened:
+            sock.close()
+
+
+def _guarded_http_hops(spec, deadline, opened):
+    url = spec["url"]
+    origin = None
+    allowed = spec["_http_host_allowlist"]
+    allowed = {h.lower().rstrip(".") for h in allowed if isinstance(h, str)} if isinstance(allowed, list) else set()
     limit = max(0, min(int(spec.get("max_bytes", 200000)), 200000))
     for _ in range(6):
         parts, host, port = _http_target(url)
@@ -351,7 +394,7 @@ def _guarded_http_get(spec):
             raise ValueError("refused: HTTP host did not resolve exclusively to public addresses")
         cls = http.client.HTTPSConnection if tls else http.client.HTTPConnection
         with closing(cls(host, port, timeout=_http_remaining(deadline))) as conn:
-            conn._create_connection = _pinned_connector(answers, deadline)
+            conn._create_connection = _pinned_connector(answers, deadline, opened)
             target = urllib.parse.urlunsplit(("", "", parts.path or "/", parts.query, ""))
             conn.request("GET", target, headers={"User-Agent": spec.get("user_agent", "hermes-expect/0.1 (read-only probe)")})
             with conn.getresponse() as response:
@@ -419,6 +462,8 @@ def probe_file(spec):
                         {"exists": False, "reason": cleanup} if cleanup else {"exists": False})
     else:
         st = os.fstat(spec.input_ref[0]) if confined else os.stat(p)
+    if (spec.get("sha256") or spec.get("contains") is not None) and not stat.S_ISREG(st.st_mode):
+        raise ValueError("refused: content checks need a regular file")  # a pipe or device can block forever
     obs = {"exists": True, "size": st.st_size, "mtime": int(st.st_mtime)}
     if renamed:
         obs["renamed_to"] = os.path.basename(renamed)
@@ -582,15 +627,16 @@ def probe_cron_job(spec):
 
 # Script output that reads like a failure even though the run "succeeded".
 HIDDEN_FAILURE = [
-    re.compile(r"^\s*Traceback \(most recent call last\)", re.M),
-    re.compile(r"\b[A-Za-z_][\w.]*(Error|Exception)\b(?=[:)\s])"),
+    # Both are written to stay linear on long script output.
+    re.compile(r"^[^\S\n]*Traceback \(most recent call last\)", re.M),
+    re.compile(r"(?<![\w.])(?:(?![A-Za-z_])\w*\.)*[A-Za-z_][\w.]*(Error|Exception)(?=[:)\s])"),
     re.compile(r"\bexited with code [1-9]"),
 ]
 _STATUS = re.compile(r"^\*\*Status:\*\* (.*)$", re.M)
 _MODE = re.compile(r"^\*\*Mode:\*\* (.*)$", re.M)
 LOUD_STATUS = ("script failed", "monitor source failed", "blocked", "error", "failed")
 _MD_HEADING = re.compile(r"^(#{1,6})\s+(.+)$")
-_PLAIN_HEADING = re.compile(r"^[A-Z][A-Z0-9 &/_-]*(?:\s+\(\d+\))?$")
+_PLAIN_HEADING = re.compile(r"^[A-Z][A-Z0-9 \t&/_-]*(?:(?<=\s)\(\d+\))?$")
 _PROBLEMS_HEADING = re.compile(r"^PROBLEMS(?:\s+\(\d+\))?$", re.I)
 
 
@@ -684,7 +730,7 @@ def probe_log_block(spec):
 
 def probe_process(spec):
     """{"pattern"} at least one process whose command line matches (pgrep -f)."""
-    r = subprocess.run(["pgrep", "-f", spec["pattern"]], capture_output=True, text=True, timeout=10)
+    r = subprocess.run(["pgrep", "-f", "--", spec["pattern"]], capture_output=True, text=True, timeout=10)
     pids = [x for x in r.stdout.split() if x.strip()]
     want = spec.get("alive", True)
     return _res(bool(pids) == want, {"alive": want}, {"pids": len(pids)})
@@ -714,11 +760,12 @@ def probe_kv_key(spec):
     try:
         row = con.execute("select 1 from %s where %s=?" % (spec.get("table", "kv"), spec.get("key_col", "k")),
                           (spec["key"],)).fetchone()
-        keys = [r[0] for r in con.execute("select %s from %s" % (spec.get("key_col", "k"), spec.get("table", "kv")))]
+        keys = heapq.nsmallest(20, (r[0] for r in con.execute(
+            "select %s from %s" % (spec.get("key_col", "k"), spec.get("table", "kv")))))
     finally:
         con.close()
     return _res(row is not None, {"key": spec["key"], "present": True},
-                {"present": row is not None, "keys": sorted(keys)[:20]})
+                {"present": row is not None, "keys": keys})
 
 
 def _load_axl_gate(gate_dir):
@@ -810,7 +857,8 @@ def probe_fuzzy(spec):
         if not text or text.splitlines()[-1].strip() == "[SILENT]":
             return _res(True, spec["question"], "silent report")
     r = subprocess.run(cmd, input=json.dumps({"question": spec["question"], "text": text}),
-                       capture_output=True, text=True, timeout=float(spec.get("timeout_s", 120)))
+                       capture_output=True, text=True,
+                       timeout=min(float(spec.get("timeout_s", 120)), _JUDGE_LIMIT_S))
     try:
         out = json.loads(r.stdout.strip().splitlines()[-1])
     except Exception:
