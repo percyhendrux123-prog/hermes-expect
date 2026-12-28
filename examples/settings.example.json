@@ -11,6 +11,7 @@
   "probe_roots": [],
   "http_host_allowlist": [],
   "skip_jobs": [],
+  "reporter_jobs": [],
   "job_probes": {
     "0123456789ab": [{"type": "log_block", "path": "~/logs/my_job.log", "window_s": 600}]
   },

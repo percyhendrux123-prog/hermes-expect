@@ -18,34 +18,41 @@ import os
 import sys
 import tempfile
 import time
+from contextlib import closing
 
 from .engine import Engine, load_config, tick
-from .store import Store
 
 
 def _replay(args):
     cfg = load_config(args.settings)
-    tmp = tempfile.mkdtemp(prefix="expect-replay-")
-    cfg.update(store=os.path.join(tmp, "replay.db"), events=os.path.join(tmp, "events.jsonl"), shadow=True)
     surfaced = []
-    eng = Engine(cfg, store=Store(cfg["store"]), surfacer=lambda tid, body: surfaced.append(body) or "replay")
+    with tempfile.TemporaryDirectory(prefix="expect-replay-") as tmp:
+        cfg.update(store=os.path.join(tmp, "replay.db"), events=os.path.join(tmp, "events.jsonl"), shadow=True)
+        eng = Engine(cfg, surfacer=lambda tid, body: surfaced.append(body) or "replay")
+        with closing(eng.store.con), open(args.actions) as actions:
+            return _replay_rows(args, eng, actions, surfaced)
+
+
+def _replay_rows(args, eng, actions, surfaced):
     labels = {}
     n = 0
-    for line in open(args.actions):
+    for line in actions:
         line = line.strip()
         if not line:
             continue
         a = json.loads(line)
         if "probes" in a:
+            # A legacy git probe cannot establish the historical SHA from today's HEAD.
+            specs = [{"sha": None, **p} if p.get("type") == "git_pushed" else p for p in a["probes"]]
             eid = eng.store.add(a["action_id"], a.get("kind", "replay"), a.get("summary", a["action_id"]),
-                                a["probes"], 0, source="replay", host=a.get("host"), now=a.get("ts"))
+                                specs, 0, source="replay", host=a.get("host"), now=a.get("ts"))
             if eid:
                 labels[eid] = a.get("label")
                 n += 1
         else:
             before = set(r[0] for r in eng.store.con.execute("select id from expectations"))
             eng.record_tool_call(a["tool"], a.get("args") or {}, a.get("result"), a.get("tool_call_id"),
-                                 now=a.get("ts"), started_at=a.get("started_ts"))
+                                 now=a.get("ts"), started_at=a.get("started_ts"), replay=True)
             for (eid,) in eng.store.con.execute("select id from expectations"):
                 if eid not in before:
                     labels[eid] = a.get("label")
@@ -56,7 +63,7 @@ def _replay(args):
     eng.store.con.execute("update expectations set deadline=0, max_wait=0, next_check=null"
                           " where fire_at is null or fire_at<=?", (now,))
     eng.store.con.commit()
-    stats = eng.check_due(now=now)
+    stats = eng.check_due(now=now, recheck_unavailable=False)
     rows = []
     for eid, aid, kind, summary, state, results, fire in eng.store.con.execute(
             "select id, action_id, kind, summary, state, results, fire_at from expectations order by created_at, id"):

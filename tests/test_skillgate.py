@@ -1,4 +1,4 @@
-"""Skill-edit gate (A687): good edit kept, pinned rule deleted -> rolled back, oversized -> fails."""
+"""Skill-edit gate: good edit kept, pinned rule deleted -> rolled back, oversized -> fails."""
 import json
 import os
 import shutil

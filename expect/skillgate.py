@@ -1,4 +1,4 @@
-"""Skill-edit gate (A687, GUARD-style): a skill edit is kept only if it breaks nothing that passed before.
+"""Skill-edit gate (GUARD-style): a skill edit is kept only if it breaks nothing that passed before.
 
 Flow, per skill_manage call that creates or changes a skill:
   pre_tool_call         snapshot each named skill dir (outside the skills tree)
@@ -435,7 +435,7 @@ class Gate:
             shutil.copytree(snap, after, symlinks=True)
 
     def _comment(self, rolled):
-        lines = ["**skillgate: skill edit rolled back** (A687 gate; pinned checks are strict)", ""]
+        lines = ["**skillgate: skill edit rolled back** (pinned checks are strict)", ""]
         for d in rolled:
             lines.append("- `%s` (%s): broke %s. Gains this edit had: %s. Checks %s/%s passed before, %s after."
                          % (d["skill"], d["action"], ", ".join("`%s` (%s)" % (r["id"], r["detail"])

@@ -4,8 +4,8 @@
 
 ok=True   the world matches the prediction
 ok=False  the world does not match (a surprise)
-ok=None   could not be judged on purpose (e.g. fuzzy probe with no local model) -> "unchecked"
-error set the probe itself failed (unreadable file, timeout) -> also a surprise
+ok=None   could not be judged -> "unchecked" (e.g. no model or unavailable git remote)
+error set the probe itself failed; ok indicates whether to treat that as a surprise
 
 This file is stdlib-only and self-contained on purpose: for a probe with "host" set, the
 engine ships this exact source over ssh to `python3 -` on that host and runs it there, so a
@@ -15,6 +15,7 @@ import hashlib
 import http.client
 import ipaddress
 import json
+import math
 import os
 import re
 import socket
@@ -30,6 +31,7 @@ from datetime import datetime
 from pathlib import Path
 
 APPLE_EPOCH = 978307200
+DEFAULT_AXL_REPO_ROOTS = ("~/dev",)
 
 
 def home_path(*parts):
@@ -392,47 +394,166 @@ def probe_http(spec):
     return _res(ok, {"status": want, "contains": spec.get("contains")}, obs)
 
 
+_FILE_SUPERSEDE_GRACE_S = 2
+
+
 def probe_file(spec):
     """{"path", "exists": true, "sha256"?, "contains"?, "mtime_after"?, "superseded_ok": true}
     superseded_ok: if the file changed after the action (mtime > action_ts + 2 s), a later write
-    replaced it on purpose; content checks are skipped and the probe passes on existence."""
+    replaced it on purpose. An exact-name SENT sibling can also match as superseded."""
     p = _x(spec["path"])
     want_exists = spec.get("exists", True)
     confined = isinstance(spec, _ConfinedProbe)
     exists = spec.input_ref is not None if confined else os.path.exists(p)
     if not want_exists:
         return _res(not exists, {"exists": False}, {"exists": exists})
+    renamed, superseded = None, False
     if not exists:
-        return _res(False, {"exists": True}, {"exists": False})
-    st = os.fstat(spec.input_ref[0]) if confined else os.stat(p)
+        # A confined probe reads only the file the owner's roots allow, never its neighbours.
+        if confined:
+            return _res(False, {"exists": True}, {"exists": False})
+        renamed, st, superseded = _sent_sibling(p, spec)
+        if not renamed:
+            cleanup = _scratch_cleanup(p)
+            return _res(None if cleanup else False, {"exists": True},
+                        {"exists": False, "reason": cleanup} if cleanup else {"exists": False})
+    else:
+        st = os.fstat(spec.input_ref[0]) if confined else os.stat(p)
     obs = {"exists": True, "size": st.st_size, "mtime": int(st.st_mtime)}
+    if renamed:
+        obs["renamed_to"] = os.path.basename(renamed)
+        obs["note"] = "renamed to SENT"
     act = spec.get("action_ts")
-    if act and spec.get("superseded_ok", True) and st.st_mtime > float(act) + 2:
+    if superseded or (not renamed and act and spec.get("superseded_ok", True)
+                      and st.st_mtime > float(act) + _FILE_SUPERSEDE_GRACE_S):
         obs["superseded"] = True
         return _res(True, {"exists": True}, obs)
     if spec.get("mtime_after") and st.st_mtime < float(spec["mtime_after"]):
         return _res(False, {"mtime_after": spec["mtime_after"]}, obs)
     if spec.get("sha256"):
-        with _probe_open(spec, p, "rb") as f:
-            h = hashlib.sha256(f.read()).hexdigest()
+        if renamed:
+            h = spec["sha256"]
+        else:
+            with _probe_open(spec, p, "rb") as f:
+                h = hashlib.sha256(f.read()).hexdigest()
         obs["sha256"] = h[:16]
         if h != spec["sha256"]:
             return _res(False, {"sha256": spec["sha256"][:16]}, obs)
     if spec.get("contains") is not None:
-        with _probe_open(spec, p, errors="replace") as f:
-            if confined:
-                f.seek(0)  # A hash check may already have read this descriptor to EOF.
-            text = f.read()
-        found = spec["contains"] in text
+        if renamed:
+            found = True
+        else:
+            with _probe_open(spec, p, errors="replace") as f:
+                if confined:
+                    f.seek(0)  # A hash check may already have read this descriptor to EOF.
+                found = spec["contains"] in f.read()
         obs["contains"] = found
         if not found:
             return _res(False, {"contains": True}, obs)
     return _res(True, {"exists": True}, obs)
 
 
+def _file_stamp(st):
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
+def _file_sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _file_contains(path, text):
+    with open(path, errors="replace") as f:
+        return text in f.read()
+
+
+def _scratch_cleanup(path):
+    """A missing durable file is a mismatch; an expired scratch location is not evidence."""
+    p = os.path.realpath(path)
+    workspaces = os.path.realpath(_x("~/.hermes/kanban/workspaces"))
+    if p.startswith(workspaces + os.sep):
+        task_dir = p[len(workspaces) + 1:].split(os.sep, 1)[0]
+        return None if os.path.lexists(os.path.join(workspaces, task_dir)) else "kanban workspace removed"
+    tmp = os.environ.get("TMPDIR")
+    if (tmp and p.startswith(os.path.realpath(tmp).rstrip(os.sep) + os.sep)) or re.match(
+            r"^/(?:private/)?var/folders/[^/]+/[^/]+/T/", p):
+        return "temporary file no longer available"
+    return None
+
+
+def is_sent_name(original, candidate, allow_suffix=False):
+    stem, ext = os.path.splitext(original)
+    prefix, suffix = os.path.splitext(candidate)
+    markers = {stem + "-SENT"}
+    if stem.endswith("-DRAFT"):
+        markers.add(stem[:-len("-DRAFT")] + "-SENT")
+    return suffix == ext and (prefix in markers or (
+        allow_suffix and any(prefix.startswith(marker + "-") for marker in markers)))
+
+
+def _sent_sibling(path, spec):
+    """Return (path, stat, superseded), preferring a sibling that satisfies the content checks."""
+    parent, name = os.path.split(path)
+    stem, ext = os.path.splitext(name)
+    sha256, contains, mtime_after = (spec.get(k) for k in ("sha256", "contains", "mtime_after"))
+    outbox = "outbox" in {part.lower() for part in os.path.normpath(parent).split(os.sep)}
+    if not (sha256 or contains) and not (ext == ".txt" and (stem.endswith("-DRAFT") or outbox)):
+        return None, None, False  # restrict name-only matches to explicit draft names or an outbox
+
+    def meets_cutoff(st):
+        return mtime_after in (None, "") or st.st_mtime >= float(mtime_after)
+
+    fallbacks = []
+    try:
+        with os.scandir(parent or ".") as entries:
+            for entry in entries:
+                exact_name = is_sent_name(name, entry.name)
+                if not exact_name and not (sha256 and is_sent_name(name, entry.name, allow_suffix=True)):
+                    continue
+                try:
+                    before = entry.stat(follow_symlinks=False)
+                    if not stat.S_ISREG(before.st_mode) or not meets_cutoff(before):
+                        continue
+                    if ((not sha256 or _file_sha256(entry.path) == sha256)
+                            and (contains is None or _file_contains(entry.path, contains))):
+                        after = os.stat(entry.path, follow_symlinks=False)
+                        if _file_stamp(before) == _file_stamp(after):
+                            return entry.path, after, False
+                        continue  # do not attach content proof to a changed sibling
+                    # A suffixed archive name still needs the hash to tie it to the action.
+                    if exact_name:
+                        fallbacks.append(entry.path)
+                except FileNotFoundError:  # another move during the scan
+                    continue
+    except (FileNotFoundError, NotADirectoryError):
+        pass
+    if not fallbacks or not spec.get("superseded_ok", True):
+        return None, None, False
+    try:
+        action_ts = float(spec.get("action_ts"))
+    except (TypeError, ValueError, OverflowError):
+        return None, None, False
+    if not math.isfinite(action_ts):
+        return None, None, False
+    for candidate in fallbacks:
+        try:
+            st = os.stat(candidate, follow_symlinks=False)
+            if (stat.S_ISREG(st.st_mode) and meets_cutoff(st)
+                    and st.st_mtime > action_ts + _FILE_SUPERSEDE_GRACE_S):
+                return candidate, st, True
+        except FileNotFoundError:
+            continue
+    return None, None, False
+
+
 def probe_cron_job(spec):
     """{"job_id", "jobs": path override, "last_status": "ok", "ran_after"?: unix,
     "enabled": true}  The job exists, is enabled, and (if ran_after) has run since then with ok."""
+    if spec.get("host_unresolved"):
+        return _res(None, "cron job host known", "no unambiguous configured host")
     path = _x(spec.get("jobs") or home_path("cron", "jobs.json"))
     with _probe_open(spec, path) as f:
         d = json.load(f)
@@ -468,6 +589,9 @@ HIDDEN_FAILURE = [
 _STATUS = re.compile(r"^\*\*Status:\*\* (.*)$", re.M)
 _MODE = re.compile(r"^\*\*Mode:\*\* (.*)$", re.M)
 LOUD_STATUS = ("script failed", "monitor source failed", "blocked", "error", "failed")
+_MD_HEADING = re.compile(r"^(#{1,6})\s+(.+)$")
+_PLAIN_HEADING = re.compile(r"^[A-Z][A-Z0-9 &/_-]*(?:\s+\(\d+\))?$")
+_PROBLEMS_HEADING = re.compile(r"^PROBLEMS(?:\s+\(\d+\))?$", re.I)
 
 
 def parse_cron_output(text):
@@ -483,8 +607,26 @@ def parse_cron_output(text):
             "mode": mode.group(1).strip() if mode else None, "body": body}
 
 
+def _report_body_for_failure_scan(body):
+    """Ignore only the reporter's quoted PROBLEMS section, not the rest of its output."""
+    lines, problems_level = [], None
+    for line in body.splitlines():
+        text = line.strip()
+        md = _MD_HEADING.fullmatch(text)
+        title = (md[2] if md else text).strip("*:").strip()
+        level = len(md[1]) if md else 0
+        if (md or _PLAIN_HEADING.fullmatch(title)) and (problems_level is None or level <= problems_level):
+            problems_level = level if _PROBLEMS_HEADING.fullmatch(title) else None
+        # Only list items and blockquotes are treated as quoted job records. A label
+        # such as "reporter: RuntimeError" alone is not evidence that another job failed.
+        if problems_level is not None and re.match(r"^(?:[-*+]\s+|>)", text):
+            continue
+        lines.append(line)
+    return "\n".join(lines)
+
+
 def probe_cron_output(spec):
-    """One cron run's output file. {"path"}.
+    """One cron run's output file. {"path", "reporter"?}.
     loud:   the scheduler itself recorded a failure (already alerted) -> ok False, loud True
     hidden: status ok/absent, but a no-agent script's output reads like a failure -> ok False
     Agent-run reports are not pattern-checked here (that's the fuzzy probe's job)."""
@@ -497,9 +639,10 @@ def probe_cron_output(spec):
         obs["loud"] = True
         return _res(False, "run ok", obs)
     if info["mode"] and info["mode"].startswith("no_agent"):
+        body = _report_body_for_failure_scan(info["body"]) if spec.get("reporter") else info["body"]
         hits = []
         for rx in HIDDEN_FAILURE:
-            m = rx.search(info["body"])
+            m = rx.search(body)
             if m:
                 hits.append(m.group(0).strip()[:80])
         if hits:
@@ -595,13 +738,18 @@ def _load_axl_gate(gate_dir):
 
 def _repos_with_commit(sha, roots):
     out = []
+    seen = set()
     for root in roots or []:
         root = _x(root)
         if not os.path.isdir(root):
             continue
-        cands = [root] if os.path.isdir(os.path.join(root, ".git")) else [
-            os.path.join(root, d) for d in sorted(os.listdir(root)) if os.path.isdir(os.path.join(root, d, ".git"))]
+        cands = [root] if os.path.exists(os.path.join(root, ".git")) else [
+            os.path.join(root, d) for d in sorted(os.listdir(root)) if os.path.exists(os.path.join(root, d, ".git"))]
         for r in cands:
+            resolved = os.path.realpath(r)
+            if resolved in seen:
+                continue
+            seen.add(resolved)
             ok = subprocess.run(["git", "-C", r, "cat-file", "-e", sha + "^{commit}"], capture_output=True,
                                 timeout=10).returncode == 0
             if ok:
@@ -611,7 +759,7 @@ def _repos_with_commit(sha, roots):
 
 def probe_axl(spec):
     """The card's AXL note checks GREEN (the AXL done-gate as one probe type).
-    {"note", "task_id"?, "gate_dir": "~/dev/axl-gate", "checker", "root", "kanban", "repo_roots": ["~/dev"]}
+    {"note", "task_id"?, "gate_dir": "~/dev/axl-gate", "checker", "root", "kanban", "repo_roots"?}
     Uses the installed axl-gate core when present. commit: evidence is resolved against the
     card's workspace, then any repo under repo_roots that has the commit. A checker that can't
     run gives ok=None (unchecked), not a surprise: the gate fails open the same way."""
@@ -628,8 +776,13 @@ def probe_axl(spec):
         st.python = spec["python"]
     m = re.findall(r"(?:^|\s)commit:([0-9a-f]{7,40})", block)
     repos = []
+    roots = spec.get("repo_roots")
+    if roots is None:
+        roots = DEFAULT_AXL_REPO_ROOTS
     for sha in m:
-        repos += [r for r in _repos_with_commit(sha, spec.get("repo_roots") or ["~/dev"]) if r not in repos]
+        for repo in _repos_with_commit(sha, roots):
+            if repo not in repos:
+                repos.append(repo)
     st.repos = repos
     db = _x(spec.get("kanban") or home_path("kanban.db"))
     try:
@@ -670,19 +823,99 @@ def probe_fuzzy(spec):
 
 
 def probe_git_pushed(spec):
-    """{"repo", "remote": "origin"} local HEAD equals the remote branch head (git ls-remote, read-only)."""
+    """{"repo", "sha", "remote"?, "ref"?} tests the captured push target using git ls-remote.
+    Legacy specs without a sha field still check the current branch for a manually stated probe."""
     repo = _x(spec["repo"])
+    expected = "local HEAD equals the remote branch head"
+    if not repo or re.search(r"\$(?:\w|\{)", repo):
+        return _res(None, expected, "repository path was not resolved at record time")
+
+    def git(*a, timeout=30):
+        return subprocess.run(["git", "-C", repo, *a], capture_output=True, text=True, timeout=timeout,
+                              env=dict(os.environ, GIT_TERMINAL_PROMPT="0"))
+
+    if "sha" in spec:
+        return _probe_captured_push(spec, git)
+
     remote = spec.get("remote", "origin")
-    def git(*a):
-        return subprocess.run(["git", "-C", repo] + list(a), capture_output=True, text=True, timeout=30)
-    head = git("rev-parse", "HEAD").stdout.strip()
-    branch = git("rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
-    r = git("ls-remote", remote, "refs/heads/" + branch)
+    head_result = git("rev-parse", "HEAD")
+    branch_result = git("rev-parse", "--abbrev-ref", "HEAD")
+    head, branch = head_result.stdout.strip(), branch_result.stdout.strip()
+    if head_result.returncode or branch_result.returncode or not head or not branch or branch == "HEAD":
+        return _unavailable(expected, "could not resolve local HEAD and branch")
+    ref = "refs/heads/" + branch
+    r = git("ls-remote", "--", remote, ref)
     if r.returncode != 0:
-        return _res(False, "remote reachable", error="ls-remote failed: " + r.stderr.strip()[:120])
-    rhead = (r.stdout.split() or [""])[0]
-    return _res(bool(head) and head == rhead, {"remote_head": head[:12]},
+        return _unavailable(expected, "ls-remote failed (exit %d)" % r.returncode)
+    rhead = next((sha for sha, _, name in (line.partition("\t") for line in r.stdout.splitlines())
+                  if name == ref), "")
+    return _res(head == rhead, {"remote_head": head[:12]},
                 {"branch": branch, "remote_head": rhead[:12] or "missing"})
+
+
+def _probe_captured_push(spec, git):
+    sha, ref, remote = (spec.get(k) for k in ("sha", "ref", "remote"))
+    if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", sha):
+        return _unavailable("git push verified", "expected full SHA was not recorded at push time")
+    expected = {"sha": sha[:12], "remote": remote, "ref": ref}
+    if ref and not ref.startswith("refs/"):
+        return _unavailable(expected, "destination ref is not fully qualified")
+    names = git("remote", timeout=5)
+    remotes = names.stdout.splitlines()
+    if names.returncode or not remotes or (remote and remote not in remotes):
+        return _unavailable(expected, "push remote not configured or unavailable")
+
+    failed = False
+    deadline = time.monotonic() + 30
+    for name in ([remote] if remote else remotes):
+        try:
+            urls = git("remote", "get-url", "--push", "--all", "--", name, timeout=5)
+            # Try the remote alias first; then raw configured URLs for a push-only
+            # endpoint. Check each expansion offline so insteadOf is never applied twice.
+            raw = git("config", "--get-all", "remote." + name + ".pushurl", timeout=5)
+            aliases = [name, *raw.stdout.splitlines()]
+        except subprocess.TimeoutExpired:
+            failed = True
+            continue
+        endpoints = list(dict.fromkeys(urls.stdout.splitlines()))
+        if urls.returncode or not endpoints:
+            failed = True
+            continue
+        matched = []
+        for endpoint in endpoints:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return _unavailable(expected, "git target checks timed out")
+            try:
+                target = _git_read_target(git, endpoint, aliases)
+                if target is None:
+                    failed = True
+                    continue
+                r = git("-c", "protocol.ext.allow=never", "ls-remote", "--refs", "--", target,
+                        *([ref] if ref else []), timeout=min(remaining, 30 if remote else 8))
+            except subprocess.TimeoutExpired:
+                failed = True
+                continue
+            if r.returncode:
+                failed = True
+                continue
+            match = next((n for s, tab, n in (line.partition("\t") for line in r.stdout.splitlines())
+                          if tab and s == sha and (not ref or n == ref)), None)
+            if match:
+                matched.append(match)
+        if matched and (not remote or len(matched) == len(endpoints)):
+            return _res(True, expected, {"remote": name, "ref": matched[0], "remote_head": sha[:12]})
+    if failed:
+        return _unavailable(expected, "one or more git targets unreadable or ambiguous")
+    return _res(False, expected, {"remote_head": "expected SHA not advertised at target"})
+
+
+def _git_read_target(git, endpoint, aliases):
+    for target in dict.fromkeys([*aliases, endpoint]):
+        result = git("ls-remote", "--get-url", "--", target, timeout=3)  # no network
+        if not result.returncode and result.stdout.rstrip("\n") == endpoint:
+            return target
+    return None
 
 
 PROBES = {
@@ -699,6 +932,10 @@ def _res(ok, expected, observed=None, error=None):
     return {"ok": ok if error is None else False, "expected": expected, "observed": observed, "error": error}
 
 
+def _unavailable(expected, error):
+    return dict(_res(None, expected), error=error)
+
+
 def run_probe(spec):
     fn = PROBES.get(spec.get("type"))
     if fn is None:
@@ -713,6 +950,8 @@ def run_probe(spec):
                     return fn(bound)
         return fn(spec)
     except Exception as e:  # a probe that can't run is itself a finding
+        if spec.get("type") == "git_pushed":
+            return _unavailable("git push verified", "git probe unavailable: " + type(e).__name__)
         return _res(False, spec.get("type"), error="%s: %s" % (type(e).__name__, str(e)[:200]))
 
 

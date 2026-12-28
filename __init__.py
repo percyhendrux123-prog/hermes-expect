@@ -82,7 +82,7 @@ class Plugin:
             self._gates[home] = Gate(cfg, surfacer=KanbanSurfacer(cfg, allow_board=False))
         return self._gates[home]
 
-    # Skill-edit gate (A687). Independent of `enabled`; off only with "skillgate": false.
+    # Skill-edit gate. Independent of `enabled`; off only with "skillgate": false.
     def on_pre_tool_call(self, tool_name=None, args=None, **kw):
         if tool_name != "skill_manage":
             return None
@@ -115,7 +115,7 @@ class Plugin:
             if tool_name in ("expect", "expect_status"):
                 return None
             now = time.time()
-            # Anchor windows on the call's start, not its return (A686).
+            # Anchor windows on the call's start, not its return.
             started = now - float(duration_ms) / 1000.0 if duration_ms else None
             self.engine().record_tool_call(tool_name, args or {}, result, tool_call_id,
                                            task_id=os.environ.get("HERMES_KANBAN_TASK") or None,

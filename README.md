@@ -60,9 +60,16 @@ write. In each case the action reported success and the world disagreed.
    nothing. A small **local** model is used only for fuzzy questions ("does this report say
    the task was done?"), and only if you configure one. No hosted model is ever called.
 3. **Stay quiet when it matches.** A match is logged and nothing else happens.
-4. **Surprise when it doesn't.** A mismatch, or a probe that can't run, becomes one comment
+4. **Surprise when it doesn't.** A mismatch, or an unexpected error in a probe, becomes one comment
    on a kanban card: what was expected, what was observed, and the evidence. The same
    surprise again (same check, same observation) is counted, not re-posted.
+
+Some checks cannot give a verdict: a cleaned scratch file, an unverified cron host, or an
+unavailable Git read is `unchecked`, not a surprise. Git read errors schedule another check
+of the remote, never another push. A missing original file can still match when a sibling
+named `-SENT` or `-SENT-…` has the same SHA-256. If the draft was edited before the rename,
+an exact `-SENT` sibling can also match as superseded when its modification time is more
+than two seconds after the action and `superseded_ok` isn't disabled.
 
 Expect never retries, resends or fixes anything. It only looks.
 
@@ -96,14 +103,14 @@ a Python/SQLite build with `Connection.deserialize`.
 | `imsg_row` | one Messages row (by GUID or row id) left the machine |
 | `imsg_since` | every outgoing Messages row in a time window is sent |
 | `http` | GET returns a status and optionally contains a string |
-| `file` | exists, sha256, contains, modified after |
+| `file` | exists, sha256, contains, modified after; a missing outbox draft can match its `-SENT` sibling by content or as superseded by a later edit |
 | `cron_job` | a Hermes cron job exists, is enabled, ran after a time with a given status |
-| `cron_output` | one cron run's output file: `loud` if the scheduler already recorded a failure, a surprise if a script's output contains a traceback or exception while the run counted as ok |
+| `cron_output` | one cron run's output file: `loud` if the scheduler recorded a failure, a surprise if a script's output contains a traceback or exception while the run counted as ok; flagged reporters can quote other jobs under `PROBLEMS` |
 | `log_block` | a wrapper log of the form `<time> [step ]rc=<n> lines=<m>`: every block for this run has `rc=0` and no forbidden line; no block at all is also a mismatch |
 | `process` | a process matching a pattern is (or isn't) running |
 | `kanban` | a field on a card |
 | `kv_key` | a key exists in a key/value table |
-| `git_pushed` | local HEAD is on the remote |
+| `git_pushed` | a captured SHA is the tip of the pushed remote ref; if no destination ref was captured, look for that SHA at an advertised ref on the named remote (or any configured remote if none was named) |
 | `axl` | an AXL/1 note checks GREEN with the AXL done-gate's checker |
 | `fuzzy` | a yes/no question about a text, answered by a local model command |
 
@@ -119,7 +126,7 @@ Nothing is installed on the remote machine.
 | `surprise` | a deterministic probe disagreed, or a probe couldn't run | once per distinct surprise |
 | `loud` | the action already reported its own failure (e.g. cron says "script failed") | no, it was already reported |
 | `fuzzy_flag` | only the local model disagreed | no (logged), unless `fuzzy_surfaces` is on |
-| `unchecked` | could not be judged on purpose (e.g. no local model configured) | no |
+| `unchecked` | no reliable verdict (e.g. no local model configured or Git remote unavailable) | no |
 
 ## Shadow mode
 
@@ -157,9 +164,15 @@ set `EXPECT_SETTINGS` for both. The plugin's `settings_path` and the checker's `
 (before the subcommand) can override it individually.
 
 Other settings include `surface_card`, `shadow`, `hosts` (SSH target, Python, cron output
-dir, per-job probes), `job_probes` (per local cron job), `fuzzy_command` (argv of a local judge, e.g.
+dir, per-job probes, optional `jobs_path` on that host), `job_probes` (per local cron job), `fuzzy_command` (argv of a local judge, e.g.
 `contrib/mlx_judge.py`), `fuzzy_agent_runs`, `fuzzy_surfaces`, `axl_gate_dir`,
-`axl_repo_roots`, `skip_prefixes`, `skip_jobs`.
+`axl_repo_roots`, `skip_prefixes`, `skip_jobs`, `reporter_jobs`.
+
+`axl_repo_roots` defaults to `["~/dev"]`; an explicit
+list replaces these defaults. `reporter_jobs` lists job IDs whose `PROBLEMS` section quotes
+other jobs' failures as bullet items or blockquotes. Scope it to the output source: top level
+for local jobs, or inside the named host's settings for remote jobs. The scheduler's own
+status and unquoted failures are still checked.
 
 ### Owner settings for model-stated probes
 
@@ -213,6 +226,14 @@ optional `host` and `label`) or a recorded tool call (`tool`, `args`, `result`, 
 uses a temporary store and never surfaces anything. Explicit probe specs in a replay file
 are trusted operator input and can read files or request URLs; don't replay untrusted files.
 Keep real replay fixtures out of this repo: they describe real systems.
+
+Historical Git replay requires an explicit `git_pushed` probe with the full `sha` from
+action-time evidence and the `remote`/fully qualified `ref` (such as `refs/heads/main`) if
+known. A raw tool-call row or an older probe without the SHA is unchecked, rather than
+re-reading the current branch as history. Use a full destination ref or `git push --porcelain`
+when recording a shorthand refspec whose namespace the standard push output doesn't identify.
+For a historical cron output probe, include the `job_id` for `reporter_jobs` to apply, or
+set `reporter: true` on the probe if it is known to be a report.
 
 ## How it fits with neighbouring plugins
 
