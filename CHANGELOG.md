@@ -1,9 +1,18 @@
 # Changelog
 
+## 0.3.4
+
+- A guarded HTTP check now ends at its time limit even when the server sends its answer a few bytes at a time.
+- Model-stated probes have limits: files over 32 MiB are not read, a database query stops after 10 seconds, and the `regex` operator is refused. File content checks need a regular file.
+- A long run of blanks or similar text in a command, a cron report or a skill file no longer takes seconds to minutes to scan.
+- Skill-edit gate: an edit it cannot snapshot is blocked; a failed restore no longer removes the skill folder; unreadable pins, a full disk or a broken settings file no longer leave an edit unchecked; linked skill folders are found and restored in place.
+- A notice that could not be written is not counted as already sent.
+- Added SECURITY.md, a Known limits section and a test workflow for Linux and macOS. The Claude Code and Grok ports are 0.1.1.
+
 ## 0.3.3
 
 - Fewer false surprises: cron checks know which host a job runs on, a job that quotes other jobs' failures (`reporter_jobs`) is judged on its own status, a push that cannot reach the remote is checked again instead of reported, and a removed scratch folder reads as cleanup.
-- A draft that was edited and renamed to `-SENT` still counts as written. A path chosen by the model never gets this: its check reads that file and nothing beside it.
+- A draft that was edited and renamed to `-SENT` still counts as written. A check the agent states itself never gets this: it reads that file and nothing beside it.
 - `axl_repo_roots` defaults to `["~/dev"]`.
 
 ## 0.3.2
