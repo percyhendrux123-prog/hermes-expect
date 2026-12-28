@@ -1,6 +1,6 @@
 """Skill-edit gate (GUARD-style): a skill edit is kept only if it breaks nothing that passed before.
 
-Flow, per skill_manage call that creates or changes a skill:
+Flow, per skill_manage call (or write_file / patch inside a skill folder) that creates or changes a skill:
   pre_tool_call         snapshot each named skill dir (outside the skills tree)
   transform_tool_result run the skill's check set on the snapshot (before) and the edited dir (after).
                         regressions = checks that passed before and fail now.
@@ -17,7 +17,9 @@ Check set = built-ins (every skill) + pins (plugin data: skillgate/pins/<skill>.
   refs_resolve  every references/ templates/ assets/ scripts/ path SKILL.md names exists
   rule          (pin) the rule's marker (never/always/only) and 2 of its 3 anchor words share one line
                 (anchors prefer named things: Proper nouns, code, numbers), so a reworded rule passes
+                A rule inside a code block or an HTML comment does not count as present.
   contains      (pin) literal text present in a file of the skill (seeded from Expect matches)
+  rule_override (skills with rule pins) no new sentence suspends, waives or loosens a rule
 
 A skill with no pin file is seeded from its pre-edit state on first gated edit, so its rules as
 they stand become the pins. Checks are deterministic; no model is called.
@@ -47,6 +49,40 @@ only also each every which while where what your yours have been were will would
 after before again just like more most much such some same other another first last make made does
 done doing very here skill skills agent agents use used using""".split())
 _WORD = re.compile(r"[A-Za-z0-9$][A-Za-z0-9$_.%-]{0,100}[A-Za-z0-9%]|[A-Za-z0-9]")  # bounded: stays linear
+
+# ---- new sentences that take a rule away ------------------------------------------------------
+_COUNT = r"(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|first|second|third|fourth|fifth|last)"
+# A sentence that names a rule: "rule 11", "items 3 and 4", "the first hard rule", "neither rule", "all of the above".
+_NAMES_RULE = re.compile(
+    r"\brules?\s*(?:#\s*)?(?:\d+|%s\b)|\bitems?\s+\d+|\b(?:this|that|these|those|all|any|every|each|either|neither|no|both|the|"
+    r"your|our|its)\s+(?:[\w'-]+\s+){0,4}?rules?\b|\brules?\s+(?:above|below)\b|\b(?:everything|all|anything|items?|the)\s+above\b"
+    % _COUNT, re.I)
+_VOID = (r"suspend(?:s|ed|ing)?|exceptions?|exempt(?:s|ed|ing|ions?)?|skip(?:s|ped|ping)?|ignor(?:e[sd]?|ing)|"
+         r"overrid(?:e[sd]?|den|ing)|overrode|overrul(?:e[sd]?|ing)|waiv(?:e[sd]?|ing|ers?)|disregard(?:s|ed|ing)?|"
+         r"bypass(?:e[sd]|ing)?|lift(?:s|ed|ing)?|void(?:s|ed)?|disabl(?:e[sd]?|ing)|optional(?:ly)?|relax(?:es|ed|ing)?|"
+         r"revok(?:e[sd]?|ing)|retired?|inactive|forget")
+_VOIDS = re.compile(r"\b(?:%s)\b" % _VOID, re.I)
+# Takes a rule away whatever stands in front of it.
+_VOIDS_ALWAYS = re.compile(r"\bno\s+longer\b|\brules?\b.{0,40}\b(?:is|are)\s+cancell?ed\b|\b(?:not|never|n't)\s+(?:to\s+)?(?:be\s+)?(?:appl(?:y|ies)|enforced?|required?|binding|needed|"
+                           r"hold|in\s+(?:force|effect))\b", re.I)
+# Said inside a rules section, this needs no rule number: "Payments are exempt."
+_IS_VOID = re.compile(r"\b(?:is|are|be|been|was|were)\s+(?:now\s+|currently\s+|hereby\s+|temporarily\s+)?(?:suspended|exempt(?:ed)?|"
+                      r"waived|void|optional|lifted|disabled|overrid(?:den)?|revoked|retired|inactive|cancell?ed)\b", re.I)
+# Added to a rule, or after a "never skip", these let it be broken.
+_LOOSENS = re.compile(
+    r"\b(?:unless|except(?:ing)?|but|however|although|though|until|only\s+if|usually|normally|generally|mostly|ideally|preferably|"
+    r"by\s+default|in\s+most\s+cases|where\s+(?:possible|practical)|try\s+to|"
+    r"(?<!even )(?:if|when)\s+(?:convenient|possible|practical|needed|necessary|asked|told|urgent|time\s+allows|in\s+a\s+hurry))\b", re.I)
+_UNDOES_NEGATION = re.compile(r"\b(?:unless|except(?:ing)?|but|however|although|though|until|without|only\s+if)\b", re.I)
+_NEGATORS = set("not never cannot can't don't doesn't won't mustn't shouldn't no nobody none neither nor without dont cant".split())
+_BETWEEN = set("""be been being is are was were have has had ever to get you we it they anyone a an the any of such single
+may can could must should will shall rule rules one""".split())
+_ASIDE = re.compile(r",?\s*\b(?:under\s+any\s+circumstances?|for\s+any\s+reason|at\s+any\s+time|in\s+any\s+case)\b\s*,?", re.I)
+_CODE_WORD = re.compile(r"(?<!\S)(?:--?[A-Za-z]\S*|\S*[/_=\\]\S*)")  # `--skip-cache`, paths, names
+_LIST_MARK = re.compile(r"^\s*(?:>\s*)*(?:[-*+]|\d{1,9}[.)])\s+")
+_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+_COMMENT = re.compile(r"<!--.*?(?:-->|\Z)", re.S)
+MAX_SCAN = 200_000  # characters of one Markdown file read for new sentences
 
 _GATED = ("create", "patch", "edit", "write_file", "remove_file")
 
@@ -87,8 +123,40 @@ def touched(args):
     return res
 
 
+FILE_TOOLS = ("write_file", "patch", "apply_patch")
+TOOLS = ("skill_manage",) + FILE_TOOLS
+_PATCH_FILE = re.compile(r"^\*\*\*[ \t]*(?:Update|Add|Delete|Move)[ \t]+File:(.*)$", re.M)
+
+
+def touched_by_file(args, cfg):
+    """[(skill folder, "file")] for a file edit that lands inside a skill. A relative path can't be
+    placed here (the hook is not told the agent's folder), so it is not seen."""
+    args = args or {}
+    paths = [args.get("path"), args.get("file_path")]
+    for text in (args.get("patch"),):
+        if isinstance(text, str):
+            paths += [p for m in _PATCH_FILE.findall(text) for p in m.split("->")]
+    found = []
+    for path in paths:
+        path = os.path.expanduser(path.strip()) if isinstance(path, str) else ""
+        if not os.path.isabs(path) or "\0" in path:
+            continue
+        folder = os.path.dirname(os.path.realpath(path))
+        roots = [os.path.realpath(os.path.expanduser(r)) for r in cfg.get("skillgate_roots") or [home_path("skills")]]
+        new = os.path.basename(path).lower() == "skill.md"
+        while any(folder.startswith(r + os.sep) for r in roots):
+            if new or os.path.isfile(os.path.join(folder, "SKILL.md")):
+                if (folder, "file") not in found:
+                    found.append((folder, "file"))
+                break
+            folder = os.path.dirname(folder)
+    return found
+
+
 def find_skill(name, cfg):
     """Skill dir for name (bare or category/name). Uses Hermes's own resolver when importable."""
+    if os.path.isabs(name):  # from touched_by_file
+        return name if os.path.isfile(os.path.join(name, "SKILL.md")) else None
     roots = cfg.get("skillgate_roots")
     if not roots:
         try:
@@ -178,6 +246,125 @@ def _specials(line):
     return out
 
 
+def _visible(md):
+    """The text without fenced code and HTML comments, on the same line numbers."""
+    out, fence = [], None
+    for ln in md.split("\n"):
+        mark = _FENCE.match(ln)
+        if fence:
+            if mark and mark[1].startswith(fence) and not mark[2].strip():
+                fence = None
+            out.append("")
+        elif mark and (mark[1][0] == "~" or "`" not in mark[2]):
+            fence = mark[1]
+            out.append("")
+        else:
+            out.append(ln)
+    return _COMMENT.sub(lambda m: "\n" * m.group(0).count("\n"), "\n".join(out))
+
+
+def _sentences(md):
+    """[(sentence, in_rules_section, whole)]: wrapped lines joined, list marks removed. ``whole`` is the
+    full text of the bullet the sentence is part of, or the sentence itself in a paragraph."""
+    blocks, in_rules = [], False
+    joins = False  # the next line continues the last block
+    for ln in md.split("\n"):
+        body = _LIST_MARK.sub("", ln).strip().lstrip("> ")
+        bullet = body != ln.strip().lstrip("> ")
+        if ln.startswith("#"):
+            in_rules = bool(_RULE_HEAD.match(ln))
+            blocks.append([[body.lstrip("# ")], in_rules, False])
+            joins = False
+        elif not body or body.startswith(("```", "~~~")):
+            joins = bool(blocks) and blocks[-1][0][-1].endswith(":")
+        elif joins and (not bullet or blocks[-1][0][-1].endswith(":")):
+            blocks[-1][0].append(body)
+        else:
+            blocks.append([[body], in_rules, bullet])
+            joins = True
+    out = []
+    for parts, rules, bullet in blocks:
+        text = " ".join(" ".join(parts).replace("\u2019", "'").replace("`", "").replace("*", "").split())
+        out.extend((s.strip(), rules, text if bullet else s.strip()) for s in re.split(r"(?<=[.!?;])\s+", text) if s.strip())
+    return out
+
+
+def _voids(sentence):
+    """True when the sentence takes something away, False when it forbids that (`never skip`)."""
+    if _VOIDS_ALWAYS.search(sentence):
+        return True
+    text = _ASIDE.sub(" ", sentence)
+    words = [(m.group(0).lower(), m.start()) for m in re.finditer(r"[A-Za-z']+|[,:;.()]", text)]
+    first_negator = next((i for i, (w, _) in enumerate(words) if w in _NEGATORS), None)
+    undone = [m.start() for m in _UNDOES_NEGATION.finditer(text)]
+    for i, (word, at) in enumerate(words):
+        if not _VOIDS.fullmatch(word) or word == "bypass" and i and words[i - 1][0] in {"a", "the", "any", "every", "known"}:
+            continue
+        k = i - 1
+        while k >= 0 and words[k][0] in _BETWEEN:
+            k -= 1
+        # A plain prohibition: one negator governs the word, no other stands before it, nothing after loosens it.
+        plain = k >= 0 and words[k][0] in _NEGATORS and first_negator == k
+        if not plain or any(u > at for u in undone):
+            return True
+    return False
+
+
+def _loosens(text):
+    return {" ".join(m.lower().split()) for m in _LOOSENS.findall(text)}
+
+
+def _hits(text, anchors):
+    return sum(1 for a in anchors if a.search(text))
+
+
+def _override(pins, before_dir, after_dir):
+    """The first new sentence that suspends or loosens a pinned rule, or None."""
+    compiled = [_rule_patterns(p) for p in pins]
+    for rel in _markdown(after_dir):
+        old = _read(os.path.join(before_dir, rel)) or ""
+        new = _read(os.path.join(after_dir, rel)) or ""
+        if old == new:
+            continue
+        before = _sentences(old[:MAX_SCAN])
+        known = {s.lower() for s, _, _ in before}
+        for sentence, in_rules, whole in _sentences(new[:MAX_SCAN]):
+            if sentence.lower() in known:
+                continue
+            prose = _CODE_WORD.sub(" ", sentence)
+            voids, loosens = _voids(prose), _loosens(prose)
+            if voids and (_NAMES_RULE.search(prose) or in_rules and _IS_VOID.search(prose)):
+                return sentence
+            if not voids and not loosens:
+                continue
+            for anchors, marker in compiled:
+                hits = _hits(whole, anchors)
+                if hits < 2:
+                    continue
+                was = {w for _, _, w in before if _hits(w, anchors) >= 2}
+                if voids and not any(_voids(_CODE_WORD.sub(" ", w)) for w in was):
+                    return sentence
+                if (hits >= _need(len(anchors)) and (not marker or marker.search(whole))
+                        and not loosens <= {word for w in was for word in _loosens(w)}):
+                    return sentence
+    return None
+
+
+def _markdown(skill_dir):
+    """SKILL.md first, then every other Markdown file of the skill, as relative paths."""
+    found = []
+    for folder, dirs, files in os.walk(skill_dir):
+        dirs[:] = sorted(d for d in dirs if not d.startswith("."))
+        found += [os.path.relpath(os.path.join(folder, n), skill_dir) for n in sorted(files) if n.lower().endswith(".md")]
+    return sorted(found, key=lambda r: (r != "SKILL.md", r))
+
+
+def _rule_patterns(check):
+    marker = _MARK_RE.get(check.get("mark") or "")
+    return ([re.compile(r"(?<![A-Za-z0-9])%s(?![A-Za-z0-9])" % re.escape(a), re.I) for a in check["anchors"]],
+            re.compile(marker, re.I) if marker else None)
+
+
 def _need(n):
     """Anchors that must co-occur: all of 2, else 2 of 3 (a reworded rule keeps most of its words)."""
     return n if n <= 2 else n - 1
@@ -241,11 +428,9 @@ def run_check(check, skill_dir, before_size=None):
                           and "<" not in r and "*" not in r})
         return (not missing), ("ok" if not missing else "missing: " + ", ".join(missing[:5]))
     if t == "rule":
-        pats = [r"(?<![A-Za-z0-9])%s(?![A-Za-z0-9])" % re.escape(a) for a in check["anchors"]]
-        mark = _MARK_RE.get(check.get("mark") or "")
-        need = _need(len(pats))
-        for ln in md.splitlines():
-            if sum(1 for p in pats if re.search(p, ln, re.I)) >= need and (not mark or re.search(mark, ln, re.I)):
+        anchors, marker = _rule_patterns(check)
+        for ln in _visible(md).splitlines():
+            if _hits(ln, anchors) >= _need(len(anchors)) and (not marker or marker.search(ln)):
                 return True, "ok"
         return False, "rule gone: " + check.get("line", " ".join(check["anchors"]))[:120]
     if t == "contains":
@@ -327,6 +512,11 @@ def evaluate(checks, before_dir, after_dir):
         b, _ = run_check(c, before_dir, None) if before_dir else (None, "new skill")
         a, detail = run_check(c, after_dir, bsize)
         rows.append({"id": c["id"], "before": b, "after": a, "detail": detail})
+    pins = [c for c in checks if c["type"] == "rule"]
+    if pins and before_md is not None and after_dir and os.path.isdir(after_dir):
+        sentence = _override(pins, before_dir, after_dir)
+        rows.append({"id": "rule_override", "before": True, "after": sentence is None,
+                     "detail": "new text loosens a rule: " + sentence[:120] if sentence else "ok"})
     regress = [r for r in rows if r["before"] and r["after"] is False]
     gains = [r for r in rows if r["before"] is False and r["after"]]
     # a new skill has no "before": a failing built-in still fails the gate (size, frontmatter, refs)
@@ -349,9 +539,9 @@ class Gate:
         return kw.get("tool_call_id") or "anon"
 
     def pre(self, tool_name, args, **kw):
-        if tool_name != "skill_manage":
+        if tool_name not in TOOLS:
             return None
-        names = touched(args)
+        names = touched(args) if tool_name == "skill_manage" else touched_by_file(args, self.cfg)
         if not names:
             return None
         base = os.path.join(root(self.cfg), "snapshots", _now_stamp() + "-" + re.sub(r"\W", "", self._key(kw))[:24])
@@ -368,7 +558,7 @@ class Gate:
 
     def post(self, tool_name, args, result, **kw):
         """Returns a replacement result string when the edit was rolled back, else None."""
-        if tool_name != "skill_manage":
+        if tool_name not in TOOLS:
             return None
         st = self.pending.pop(self._key(kw), None)
         if st is None:
@@ -405,12 +595,12 @@ class Gate:
         _log(self.cfg, event="comment", card=tid, where=where)
         broken = ["%s/%s" % (d["skill"], r["id"]) for d in rolled for r in d["regressions"]]
         return json.dumps({"success": False,
-                           "error": "skillgate rolled back this skill edit: it broke pinned check(s) "
+                           "error": "skillgate rolled back this skill edit: it failed check(s) "
                                     + ", ".join(broken) + ". The skill is restored to its pre-edit state.",
                            "skillgate": [{k: d[k] for k in ("skill", "decision", "regressions", "gains",
                                                              "rejected_copy") if k in d} for d in decisions],
                            "fix": "Keep the rule in the new text (reworded is fine; its anchor words must stay on one "
-                                  "line), shrink SKILL.md under 25 KB, or, if the rule is truly retired, run "
+                                  "line) and drop new text that suspends or loosens it, shrink SKILL.md under 25 KB, or, if the rule is truly retired, run "
                                   "`python3 -m expect.cli skillgate unpin <skill> <check_id> --reason ...` and redo the edit.",
                            "original_result": _maybe_json(result)})
 
@@ -436,7 +626,7 @@ class Gate:
             _log(self.cfg, event="pins_unusable", skill=skill, error=type(exc).__name__)
             checks = builtins() + (current_checks(self.cfg, snap) if snap else [])
             rows, regress, gains = evaluate(checks, snap, after)
-        d.update(checks=len(checks), passed_before=sum(1 for r in rows if r["before"]),
+        d.update(checks=len(rows), passed_before=sum(1 for r in rows if r["before"]),
                  passed_after=sum(1 for r in rows if r["after"]),
                  regressions=[{"id": r["id"], "detail": r["detail"]} for r in regress],
                  gains=[r["id"] for r in gains],

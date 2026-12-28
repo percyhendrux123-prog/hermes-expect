@@ -412,6 +412,8 @@ def run_checker(block, card, settings, db):
             cmd = argv[3:]
             if cmd[0] == 'rev-parse':
                 text = 'main' if '--abbrev-ref' in cmd else head
+            elif cmd[0] in ('remote', 'config') or '--get-url' in cmd:
+                text = 'https://example.invalid/repo.git'
             elif mode == 'timeout':
                 raise subprocess.TimeoutExpired(argv, kwargs['timeout'])
             elif mode == 'offline':

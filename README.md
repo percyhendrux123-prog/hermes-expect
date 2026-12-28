@@ -311,16 +311,22 @@ set `reporter: true` on the probe if it is known to be a report.
   our own test (it doubted a successful post that mentioned one unconfirmed check, and
   answered "no" to "[SILENT]"). That is why fuzzy-only disagreement is logged and not
   surfaced by default, and why `[SILENT]` and empty reports count as done without asking.
+- `git_pushed` contacts the remote from outside the repository, so an SSH command, credential helper
+  or proxy set in that repository's own config is not used. A remote that needs one is reported as
+  unchecked. An SSH `Host` alias or your user-level git config works.
 - An unreachable remote host is one surprise per distinct error, not a health monitor. An SSH
   host on Python older than 3.11 has no cap on the size of a single database value.
 
 **Skill-edit gate**
 
-- It sees only `skill_manage`. A skill changed with `write_file`, `patch`, a terminal command,
-  a script, another plugin or an editor is not checked. `delete` is not gated, and a skill that
+- It sees `skill_manage`, and `write_file` and `patch` with a full path into a skill folder. A skill
+  changed with a relative path, a terminal command, a script, another plugin or an editor is not
+  checked. To close that, make the skills folder read-only for the user the agent runs as. `delete` is not gated, and a skill that
   is deleted and created again gets new pins.
-- The rule check compares words, not meaning. It pins rule-shaped bullets in `SKILL.md`
-  (30 at most); rules written as prose or kept in other files are not pinned.
+- The rule check reads words, not meaning. It pins rule-shaped bullets in `SKILL.md`
+  (30 at most); rules written as prose or kept in other files are not pinned. New text that takes a
+  rule away without naming it or using its words ("payments are exempt", outside a rules section),
+  or in another language, is kept. It reads the first 200,000 characters of a file.
 - If the check after an edit fails with an error, or Hermes drops the hook for running too
   long, the edit stays and only the Hermes log says so.
 
@@ -372,7 +378,8 @@ cp LICENSE claude-plugin/expect/LICENSE
 
 A skill edit is kept only if it breaks nothing that passed before (after GUARD, see Credit above).
 
-- `pre_tool_call` on `skill_manage` (create, patch, edit, write_file, remove_file): snapshot each
+- `pre_tool_call` on `skill_manage` (create, patch, edit, write_file, remove_file), and on
+  `write_file` and `patch` when the file is inside a skill folder: snapshot each
   named skill to `<profile-home>/plugin-data/expect/skillgate/snapshots/` by default
   (outside the skills tree; last 60 kept). If the snapshot cannot be taken, the edit is blocked.
 - `transform_tool_result`: run the check set on the snapshot and on the edited skill.
@@ -388,7 +395,10 @@ A skill edit is kept only if it breaks nothing that passed before (after GUARD, 
   gated edit: each rule-shaped bullet (never/always/must/only, or any bullet under a rules/pitfalls
   heading) becomes a `rule` check (its marker plus 2 of 3 anchor words on one line, so rewording
   passes and deletion or a flipped rule fails), and each Expect `match` on a file in the skill
-  becomes a `contains` check. Deterministic; no model call. If a pin file cannot be read, the
+  becomes a `contains` check. A rule moved into a code block or an HTML comment counts as gone. In a
+  skill with rule pins, a new sentence in any of its Markdown files that suspends, waives or loosens
+  a rule ("rule 3 is optional", "unless urgent") fails `rule_override`; "never skip rule 3" does not.
+  Deterministic; no model call. If a pin file cannot be read, the
   edit is judged against pins taken from the pre-edit skill and the file is left as it is.
 - Every decision is one line in `skillgate/log.jsonl` (skipped if the disk cannot take it).
 

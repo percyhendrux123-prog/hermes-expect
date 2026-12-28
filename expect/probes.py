@@ -23,6 +23,7 @@ import socket
 import sqlite3
 import stat
 import subprocess
+import tempfile
 import threading
 import time
 import urllib.error
@@ -797,8 +798,7 @@ def _repos_with_commit(sha, roots):
             if resolved in seen:
                 continue
             seen.add(resolved)
-            ok = subprocess.run(["git", "-C", r, "cat-file", "-e", sha + "^{commit}"], capture_output=True,
-                                timeout=10).returncode == 0
+            ok = _git(r, "cat-file", "-e", sha + "^{commit}", timeout=10).returncode == 0
             if ok:
                 out.append(r)
     return out
@@ -870,6 +870,32 @@ def probe_fuzzy(spec):
     return _res((not yes) if spec.get("invert") else yes, spec["question"], out.get("why", "")[:200])
 
 
+def _git(repo, *args, timeout=30):
+    """One git command in ``repo``. These only read the repository and its settings; none contacts a
+    remote, so none runs a program the repository names (a partial clone may not fetch either)."""
+    return subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True, timeout=timeout,
+                          env=dict(os.environ, GIT_TERMINAL_PROMPT="0", GIT_NO_LAZY_FETCH="1"))
+
+
+@contextmanager
+def _outside_git():
+    """git run from an empty folder, for the calls that reach a remote. The repository being checked can
+    name an SSH command, a credential helper or a proxy in its own settings; whoever can write there
+    must not get a program run by the checker. Your own user-level git settings still apply."""
+    with tempfile.TemporaryDirectory(prefix="expect-git-") as folder:
+        env = {k: v for k, v in os.environ.items() if k not in _GIT_REPO_ENV}
+        env.update(GIT_TERMINAL_PROMPT="0", GIT_CEILING_DIRECTORIES=os.path.dirname(os.path.realpath(folder)))
+
+        def git(*args, timeout=30):
+            return subprocess.run(["git", "-c", "protocol.ext.allow=never", *args], cwd=folder, env=env,
+                                  capture_output=True, text=True, timeout=timeout)
+        yield git
+
+
+_GIT_REPO_ENV = {"GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+                 "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_PREFIX"}
+
+
 def probe_git_pushed(spec):
     """{"repo", "sha", "remote"?, "ref"?} tests the captured push target using git ls-remote.
     Legacy specs without a sha field still check the current branch for a manually stated probe."""
@@ -879,11 +905,14 @@ def probe_git_pushed(spec):
         return _res(None, expected, "repository path was not resolved at record time")
 
     def git(*a, timeout=30):
-        return subprocess.run(["git", "-C", repo, *a], capture_output=True, text=True, timeout=timeout,
-                              env=dict(os.environ, GIT_TERMINAL_PROMPT="0"))
+        return _git(repo, *a, timeout=timeout)
 
-    if "sha" in spec:
-        return _probe_captured_push(spec, git)
+    with _outside_git() as reach:
+        return _probe_captured_push(spec, git, reach) if "sha" in spec else _probe_current_branch(spec, git, reach)
+
+
+def _probe_current_branch(spec, git, reach):
+    expected = "local HEAD equals the remote branch head"
 
     remote = spec.get("remote", "origin")
     head_result = git("rev-parse", "HEAD")
@@ -892,7 +921,12 @@ def probe_git_pushed(spec):
     if head_result.returncode or branch_result.returncode or not head or not branch or branch == "HEAD":
         return _unavailable(expected, "could not resolve local HEAD and branch")
     ref = "refs/heads/" + branch
-    r = git("ls-remote", "--", remote, ref)
+    urls = git("remote", "get-url", "--", remote, timeout=5)
+    endpoint = urls.stdout.splitlines()[0] if not urls.returncode and urls.stdout.strip() else remote
+    target = _git_read_target(reach, _absolute(spec, endpoint), _raw_urls(git, remote))
+    if target is None:
+        return _unavailable(expected, "remote address could not be resolved outside the repository")
+    r = reach("ls-remote", "--", target, ref)
     if r.returncode != 0:
         return _unavailable(expected, "ls-remote failed (exit %d)" % r.returncode)
     rhead = next((sha for sha, _, name in (line.partition("\t") for line in r.stdout.splitlines())
@@ -901,7 +935,22 @@ def probe_git_pushed(spec):
                 {"branch": branch, "remote_head": rhead[:12] or "missing"})
 
 
-def _probe_captured_push(spec, git):
+def _absolute(spec, endpoint):
+    """A remote kept as a relative folder is relative to the repository, not to where git now runs."""
+    if endpoint.startswith("/") or re.match(r"[^/]*:", endpoint):
+        return endpoint
+    return os.path.normpath(os.path.join(_x(spec["repo"]), endpoint))
+
+
+def _raw_urls(git, name):
+    """The addresses as written in the settings, before any ``insteadOf`` rewrite."""
+    found = []
+    for key in ("pushurl", "url"):
+        found += git("config", "--get-all", "remote." + name + "." + key, timeout=5).stdout.splitlines()
+    return found
+
+
+def _probe_captured_push(spec, git, reach):
     sha, ref, remote = (spec.get(k) for k in ("sha", "ref", "remote"))
     if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", sha):
         return _unavailable("git push verified", "expected full SHA was not recorded at push time")
@@ -918,10 +967,9 @@ def _probe_captured_push(spec, git):
     for name in ([remote] if remote else remotes):
         try:
             urls = git("remote", "get-url", "--push", "--all", "--", name, timeout=5)
-            # Try the remote alias first; then raw configured URLs for a push-only
-            # endpoint. Check each expansion offline so insteadOf is never applied twice.
-            raw = git("config", "--get-all", "remote." + name + ".pushurl", timeout=5)
-            aliases = [name, *raw.stdout.splitlines()]
+            # Try the addresses as written, then as resolved. Check each expansion offline so
+            # insteadOf is never applied twice.
+            aliases = _raw_urls(git, name)
         except subprocess.TimeoutExpired:
             failed = True
             continue
@@ -935,11 +983,11 @@ def _probe_captured_push(spec, git):
             if remaining <= 0:
                 return _unavailable(expected, "git target checks timed out")
             try:
-                target = _git_read_target(git, endpoint, aliases)
+                target = _git_read_target(reach, _absolute(spec, endpoint), aliases)
                 if target is None:
                     failed = True
                     continue
-                r = git("-c", "protocol.ext.allow=never", "ls-remote", "--refs", "--", target,
+                r = reach("ls-remote", "--refs", "--", target,
                         *([ref] if ref else []), timeout=min(remaining, 30 if remote else 8))
             except subprocess.TimeoutExpired:
                 failed = True

@@ -46,6 +46,9 @@ STATUS_SCHEMA = {
 }
 
 
+GATED_TOOLS = ("skill_manage", "write_file", "patch", "apply_patch")
+
+
 class Plugin:
     def __init__(self, ctx):
         self.ctx = ctx
@@ -89,7 +92,7 @@ class Plugin:
 
     # Skill-edit gate. Independent of `enabled`; off only with "skillgate": false.
     def on_pre_tool_call(self, tool_name=None, args=None, **kw):
-        if tool_name != "skill_manage":
+        if tool_name not in GATED_TOOLS:
             return None
         try:
             if self._cfg().get("skillgate", True) is False:
@@ -103,7 +106,7 @@ class Plugin:
         return None
 
     def on_transform_tool_result(self, tool_name=None, args=None, result=None, **kw):
-        if tool_name != "skill_manage":
+        if tool_name not in GATED_TOOLS:
             return None
         try:
             if self._cfg().get("skillgate", True) is False:
