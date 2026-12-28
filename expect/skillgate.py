@@ -544,7 +544,10 @@ class Gate:
         names = touched(args) if tool_name == "skill_manage" else touched_by_file(args, self.cfg)
         if not names:
             return None
-        base = os.path.join(root(self.cfg), "snapshots", _now_stamp() + "-" + re.sub(r"\W", "", self._key(kw))[:24])
+        store = os.path.join(root(self.cfg), "snapshots")
+        os.makedirs(store, exist_ok=True)
+        # A name of its own, also for two calls in the same millisecond.
+        base = tempfile.mkdtemp(prefix="%s-%s-" % (_now_stamp(), re.sub(r"\W", "", self._key(kw))[:24]), dir=store)
         snaps = {}
         for name, action in names:
             sd = find_skill(name, self.cfg)

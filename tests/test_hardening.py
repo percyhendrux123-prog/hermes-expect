@@ -452,6 +452,18 @@ class RuleOverride(unittest.TestCase):
                 self.assertLess(time.monotonic() - started, 5)
 
 
+class SnapshotNames(GateBase):
+    def test_two_calls_in_the_same_millisecond_both_get_a_snapshot(self):
+        with patch.object(G, "_now_stamp", lambda: "20260101-000000-000"):
+            for _ in range(2):
+                self.assert_rolled_back(self.drop_rule_again())
+
+    def drop_rule_again(self):
+        self.gate.pre("skill_manage", self.args)
+        (self.skill / "SKILL.md").write_text(SKILL.replace(RULE, ""))
+        return self.gate.post("skill_manage", self.args, "{}")
+
+
 class FileToolsReachTheGate(GateBase):
     def edit(self, tool, args, write):
         self.assertIsNone(self.gate.pre(tool, args, tool_call_id="f"))
