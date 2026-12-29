@@ -978,12 +978,8 @@ def _probe_captured_push(spec, git, reach):
     if names.returncode or not remotes or (remote and remote not in remotes):
         return _unavailable(expected, "push remote not configured or unavailable")
     if "address" in spec:  # recorded with the push: a remote that points elsewhere now says nothing about it
-        try:
-            now = git("remote", "get-url", "--push", "--all", "--", remote, timeout=5) if remote else None
-        except subprocess.TimeoutExpired:
-            now = None
-        if spec["address"] is None or now is None or now.returncode or push_address(now.stdout) != spec["address"]:
-            return _unavailable(expected, "the remote's address changed since the push, or was not recorded")
+        if not remote or spec["address"] is None:
+            return _unavailable(expected, "the remote's address was not recorded")
 
     failed = False
     deadline = time.monotonic() + 30
@@ -996,6 +992,9 @@ def _probe_captured_push(spec, git, reach):
         except subprocess.TimeoutExpired:
             failed = True
             continue
+        # The answer that is compared is the one that is used below: it is read once.
+        if "address" in spec and not urls.returncode and push_address(urls.stdout) != spec["address"]:
+            return _unavailable(expected, "the remote's address changed since the push")
         endpoints = list(dict.fromkeys(urls.stdout.splitlines()))
         if urls.returncode or not endpoints:
             failed = True

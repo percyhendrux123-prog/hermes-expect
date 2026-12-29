@@ -549,6 +549,25 @@ def run_checker(block, card, settings, db):
         self.assertIsNone(P.run_probe(dict(spec, address=None))['ok'])
         self.assertNotIn('push-only', json.dumps(spec))
 
+    def test_git_uses_the_address_it_compared(self):
+        repo, _ = self.push_fixture()
+        elsewhere = self.root / 'elsewhere.git'
+        self.git(repo, 'clone', '-q', '--bare', str(self.root / 'fork.git'), str(elsewhere))
+        _, spec = self.record_push(repo, 'fork', 'feat/v4')
+        run, asked, reached = P.subprocess.run, [], []
+
+        def moved(argv, **kw):  # the remote is pointed elsewhere right after its address was first read
+            result = run(argv, **kw)
+            reached.extend(a for a in argv if a == str(elsewhere) and 'ls-remote' in argv and '--get-url' not in argv)
+            if 'get-url' in argv and not asked:
+                asked.append(argv)
+                run(['git', '-C', str(repo), 'remote', 'set-url', 'fork', str(elsewhere)], check=True)
+            return result
+
+        with patch.object(P.subprocess, 'run', side_effect=moved):
+            P.run_probe(spec)
+        self.assertEqual((len(asked), reached), (1, []))
+
     def test_git_does_not_apply_url_rewrite_twice_to_push_endpoint(self):
         repo, _ = self.push_fixture()
         actual = str(self.root / 'fork.git')

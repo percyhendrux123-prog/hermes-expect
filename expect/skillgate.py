@@ -95,6 +95,7 @@ _LIST_MARK = re.compile(r"^\s*(?:>\s*)*(?:[-*+]|\d{1,9}[.)])\s+")
 _FENCE = re.compile(r"(`{3,}|~{3,})(.*)$")
 _FENCE_END = re.compile(r"\s*(`{3,}|~{3,})\s*$")
 _ITEM = re.compile(r"(?:[-*+]|\d{1,9}[.)])(?: {1,4}(?=\S)| )")
+MAX_FOLDERS = 20_000  # looked through to find which link leads to an edited file
 MAX_SCAN = 200_000  # characters of one Markdown file read for new sentences
 MAX_SECONDS = 10  # for all files of one skill; Hermes drops a hook after 30 and keeps the edit
 
@@ -178,18 +179,34 @@ def _skill_of(path, roots):
                 places.append((root, os.path.join(root, os.path.relpath(given, above))))
     if not places and (new or _has_skill_above(real)):  # to the target: which link leads there?
         for r in roots:
-            for at, dirs, _ in os.walk(r):
-                dirs[:] = [d for d in dirs if not d.startswith(".")]
-                for link in (os.path.join(at, d) for d in dirs):
-                    target = os.path.realpath(link) if os.path.islink(link) else None
-                    if target and (real + os.sep).startswith(target + os.sep):
-                        places.append((r, os.path.normpath(os.path.join(link, os.path.relpath(real, target)))))
+            for link, target in _links(r):
+                if (real + os.sep).startswith(target + os.sep):
+                    places.append((r, os.path.normpath(os.path.join(link, os.path.relpath(real, target)))))
     for r, folder in places:
         while folder.startswith(r + os.sep):
             if new or os.path.isfile(os.path.join(folder, "SKILL.md")):
                 return folder
             folder = os.path.dirname(folder)
     return None
+
+
+def _links(root):
+    """(link, target) for every linked folder under a skills root, links inside linked folders too. Each
+    real folder is entered once, so a loop ends; after MAX_FOLDERS it stops looking."""
+    entered, todo = {root}, [root]
+    while todo and len(entered) < MAX_FOLDERS:
+        try:
+            with os.scandir(todo.pop()) as found:
+                folders = [(e.path, e.is_symlink()) for e in found if not e.name.startswith(".") and e.is_dir()]
+        except OSError:
+            continue
+        for path, linked in folders:
+            target = os.path.realpath(path)
+            if linked:
+                yield path, target
+            if target not in entered:
+                entered.add(target)
+                todo.append(path)
 
 
 def _has_skill_above(folder):
@@ -313,14 +330,19 @@ def _visible(md):
     lines = md.split("\n")
     last_end = max((n for n, ln in enumerate(lines) if "-->" in ln), default=-1)
     out, items = [], []  # items: the columns where the open list items' text starts
-    fence, comment, para = None, False, False
+    fence, inside, comment, para = None, 0, False, False  # inside: the column of the list item a fence is in
     for n, raw in enumerate(lines):
         if fence:
             mark = _FENCE_END.match(raw)
+            text = raw.expandtabs(4)
             if mark and mark[1].startswith(fence):
                 fence = None
-            out.append("")
-            continue
+                out.append("")
+                continue
+            if not text.strip() or len(text) - len(text.lstrip()) >= inside:
+                out.append("")
+                continue
+            fence = None  # back outside the list item, and so outside its code block
         if comment:
             _, end, raw = raw.partition("-->")
             if not end:
@@ -350,7 +372,7 @@ def _visible(md):
                 body = body[mark.end():]
             mark = _FENCE.match(body)
             if mark and (mark[1][0] == "~" or "`" not in mark[2]):
-                fence, para = mark[1], False
+                fence, inside, para = mark[1], items[-1] if items else 0, False
                 out.append("")
                 continue
         text, at = [], 0
@@ -714,8 +736,10 @@ class Gate:
             sd = find_skill(name, self.cfg)
             snap = None
             label = first = os.path.basename((sd or name).rstrip("/"))
+            tail = 1
             while label in labels.values():  # the same folder name in two categories
-                label = "%s-%d" % (first, len(labels) + 1)
+                tail += 1
+                label = "%s-%d" % (first, tail)
             labels[name] = label
             if sd and os.path.isdir(sd):
                 snap = os.path.join(base, label)
@@ -754,7 +778,7 @@ class Gate:
         self._prune()
         if not rolled:
             return None
-        body = self._comment(rolled)
+        body = self._comment([d for d in decisions if d["regressions"] or d["decision"] in ("rolled_back", "restore_failed")])
         where = None
         tid = os.environ.get("HERMES_KANBAN_TASK") or self.cfg.get("surface_card")
         if self.surfacer:
@@ -849,6 +873,10 @@ class Gate:
     def _comment(self, rolled):
         lines = ["**skillgate: skill edit rolled back** (pinned checks are strict)", ""]
         for d in rolled:
+            if not d["regressions"]:
+                lines.append("- `%s` (%s): passed its own checks; %s with the rest of the call." % (
+                    d["skill"], d["action"], "undone" if d["decision"] == "rolled_back" else "could not be undone"))
+                continue
             lines.append("- `%s` (%s): broke %s. Gains this edit had: %s. Checks %s/%s passed before, %s after."
                          % (d["skill"], d["action"], ", ".join("`%s` (%s)" % (r["id"], r["detail"])
                                                                for r in d["regressions"]),
@@ -876,7 +904,11 @@ class Gate:
 
 
 def _whereabouts(after, snap):
-    state = "the edited version is still installed" if after and os.path.isdir(after) else "the skill folder is MISSING"
+    state = "the edited version is still installed"
+    if not after or not os.path.isdir(after):
+        beside = os.path.dirname(os.path.realpath(after)) if after else ""
+        kept = [os.path.join(beside, d, "edited") for d in (os.listdir(beside) if beside else []) if d.startswith(".skillgate-")]
+        state = "the skill folder is MISSING" + "".join(", the edited version is in %s" % k for k in kept if os.path.isdir(k))
     return state + (", the version before the edit is in %s" % snap if snap else "")
 
 

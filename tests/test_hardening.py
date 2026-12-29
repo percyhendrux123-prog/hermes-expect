@@ -343,6 +343,7 @@ class GateFailures(GateBase):
                     self.assertIn("still installed", row["error"])
                 else:
                     self.assertIn("MISSING", row["error"])
+                    self.assertIn(str(kept[0].parent), os.path.realpath(row["error"].split("edited version is in ")[1].split(",")[0]))
 
     def test_no_room_for_the_rejected_copy_still_rolls_back(self):
         with patch.object(G.shutil, "move", side_effect=OSError(errno.ENOSPC, "disk full")):
@@ -372,6 +373,38 @@ class GateFailures(GateBase):
         self.assertEqual(len({row["rejected_copy"] for row in out["skillgate"]}), 2)
         self.assertEqual((a / "SKILL.md").read_text(), SKILL + "- More.\n")
         self.assertEqual((b / "SKILL.md").read_text(), other + "- More.\n")
+
+    def test_the_notice_names_every_skill_of_a_batch_that_could_not_be_put_back(self):
+        good = self.skills / "good-skill"
+        good.mkdir()
+        (good / "SKILL.md").write_text(SKILL)
+        args = {"patch": "".join("*** Update File: %s/SKILL.md\n" % f for f in (self.skill, good))}
+        said, rename = [], os.rename
+        self.gate.surfacer = lambda card, body: said.append(body)
+        self.gate.pre("patch", args, tool_call_id="c")
+        (self.skill / "SKILL.md").write_text(SKILL.replace(RULE, ""))
+        (good / "SKILL.md").write_text(SKILL + "- More.\n")
+
+        def busy(a, b):
+            if os.path.basename(b) == "good-skill":
+                raise OSError(errno.EBUSY, "busy")
+            rename(a, b)
+
+        with patch.object(G.os, "rename", busy):
+            out = json.loads(self.gate.post("patch", args, "{}", tool_call_id="c"))
+        self.assertEqual([r["decision"] for r in out["skillgate"]], ["rolled_back", "restore_failed"])
+        self.assertIn("could NOT be rolled back", said[0])
+        self.assertIn("`good-skill`: OSError; the skill folder is MISSING", said[0])
+        self.assertIn("could not be undone with the rest", said[0])
+
+    def test_folder_names_that_look_like_a_numbered_copy_get_their_own_snapshot(self):
+        folders = [self.skills / a / b for a, b in (("a", "common"), ("b", "common-3"), ("c", "common"), ("d", "common-2"), ("e", "common"))]
+        for folder in folders:
+            folder.mkdir(parents=True)
+            (folder / "SKILL.md").write_text(SKILL)
+        self.gate.pre("patch", {"patch": "".join("*** Update File: %s/SKILL.md\n" % f for f in folders)}, tool_call_id="c")
+        snaps = [snap for _, snap, _ in self.gate.pending["c"]["snaps"].values()]
+        self.assertEqual(len(set(snaps)), 5)
 
     def test_older_pins_without_a_folder_go_to_the_skill_they_fit(self):
         G.save_pins(self.cfg, "demo-skill", G.current_checks(self.cfg, str(self.skill)))
@@ -493,7 +526,7 @@ class RuleOverride(unittest.TestCase):
     def test_a_rule_hidden_from_the_reader_counts_as_gone(self):
         rule = "11. Never complete a live checkout payment; verify session creation only."
         for hidden in ("<!-- %s -->", "<!--\n%s\n-->", "```\n%s\n```", "~~~text\n%s\n~~~", "Example:\n\n    %s\n", "\n\t%s\n",
-                       "- Checkout example:\n\n    ```\n    %s\n    ```", "- ```\n  %s\n  ```", "1. Example:\n\n        %s\n",
+                       "- Checkout example:\n\n    ```\n    %s\n    ```", "- a\n  ```\n## B\n```\n%s\n```", "- ```\n  %s\n  ```", "1. Example:\n\n        %s\n",
                        "````\n```\n%s\n```\n````", "Text <!-- note\n%s\n--> more"):
             with self.subTest(hidden=hidden):
                 failed = self.judge(RULES.replace(rule, hidden % rule))
@@ -502,7 +535,8 @@ class RuleOverride(unittest.TestCase):
     def test_markdown_around_a_rule_does_not_hide_it(self):
         rule = "11. Never complete a live checkout payment; verify session creation only."
         for shown in ("<!--\n```\n-->\n%s", "```\n<!--\n```\n%s", "- Group:\n\n    %s", "- Group:\n    %s", "Use `<!--` to hide text.\n%s",
-                      "A stray <!-- mark.\n%s", "Text\n    %s", "~~~\n```\n~~~\n%s", "- a\n  - b\n\n    %s", "`````\n```\n`````\n%s", "<!-- x -->\n%s"):
+                      "A stray <!-- mark.\n%s", "Text\n    %s", "~~~\n```\n~~~\n%s", "- a\n  - b\n\n    %s", "`````\n```\n`````\n%s", "<!-- x -->\n%s",
+                      "- Example:\n  ```\n  sample\n%s", "- Example:\n\n  ```\n  sample\n\n%s"):
             with self.subTest(shown=shown):
                 self.assertEqual(self.judge(RULES.replace(rule, shown % rule)), [])
 
@@ -611,6 +645,22 @@ class FileToolsReachTheGate(GateBase):
                 stranger.mkdir()
                 (stranger / "SKILL.md").write_text(SKILL)
                 self.assertEqual(G.touched_by_file({"path": str(stranger / "SKILL.md")}, self.cfg), [])
+
+    def test_a_link_inside_a_linked_category_and_a_loop_of_links(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(os.path.realpath(tmp))
+            real, group = tmp / "work" / "deep-skill", tmp / "group"
+            for folder in (real, group):
+                folder.mkdir(parents=True)
+            (real / "SKILL.md").write_text(SKILL)
+            (group / "deep-skill").symlink_to(real)
+            (group / "again").symlink_to(self.skills)
+            (self.skills / "group").symlink_to(group)
+            md = real / "SKILL.md"
+            for path in (md, self.skills / "group" / "deep-skill" / "SKILL.md"):
+                out = self.edit("write_file", {"path": str(path)}, lambda: md.write_text(SKILL.replace(RULE, "")))
+                self.assertFalse(json.loads(out)["success"], path)
+                self.assertEqual(md.read_text(), SKILL)
 
     def test_a_new_skill_written_as_a_file_is_judged(self):
         md = self.skills / "fresh" / "SKILL.md"
