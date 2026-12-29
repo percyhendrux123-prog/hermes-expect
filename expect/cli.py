@@ -18,34 +18,41 @@ import os
 import sys
 import tempfile
 import time
+from contextlib import closing
 
 from .engine import Engine, load_config, tick
-from .store import Store
 
 
 def _replay(args):
     cfg = load_config(args.settings)
-    tmp = tempfile.mkdtemp(prefix="expect-replay-")
-    cfg.update(store=os.path.join(tmp, "replay.db"), events=os.path.join(tmp, "events.jsonl"), shadow=True)
     surfaced = []
-    eng = Engine(cfg, store=Store(cfg["store"]), surfacer=lambda tid, body: surfaced.append(body) or "replay")
+    with tempfile.TemporaryDirectory(prefix="expect-replay-") as tmp:
+        cfg.update(store=os.path.join(tmp, "replay.db"), events=os.path.join(tmp, "events.jsonl"), shadow=True)
+        eng = Engine(cfg, surfacer=lambda tid, body: surfaced.append(body) or "replay")
+        with closing(eng.store.con), open(args.actions) as actions:
+            return _replay_rows(args, eng, actions, surfaced)
+
+
+def _replay_rows(args, eng, actions, surfaced):
     labels = {}
     n = 0
-    for line in open(args.actions):
+    for line in actions:
         line = line.strip()
         if not line:
             continue
         a = json.loads(line)
         if "probes" in a:
+            # A legacy git probe cannot establish the historical SHA from today's HEAD.
+            specs = [{"sha": None, **p} if p.get("type") == "git_pushed" else p for p in a["probes"]]
             eid = eng.store.add(a["action_id"], a.get("kind", "replay"), a.get("summary", a["action_id"]),
-                                a["probes"], 0, source="replay", host=a.get("host"), now=a.get("ts"))
+                                specs, 0, source="replay", host=a.get("host"), now=a.get("ts"))
             if eid:
                 labels[eid] = a.get("label")
                 n += 1
         else:
             before = set(r[0] for r in eng.store.con.execute("select id from expectations"))
             eng.record_tool_call(a["tool"], a.get("args") or {}, a.get("result"), a.get("tool_call_id"),
-                                 now=a.get("ts"), started_at=a.get("started_ts"))
+                                 now=a.get("ts"), started_at=a.get("started_ts"), replay=True)
             for (eid,) in eng.store.con.execute("select id from expectations"):
                 if eid not in before:
                     labels[eid] = a.get("label")
@@ -56,7 +63,7 @@ def _replay(args):
     eng.store.con.execute("update expectations set deadline=0, max_wait=0, next_check=null"
                           " where fire_at is null or fire_at<=?", (now,))
     eng.store.con.commit()
-    stats = eng.check_due(now=now)
+    stats = eng.check_due(now=now, recheck_unavailable=False)
     rows = []
     for eid, aid, kind, summary, state, results, fire in eng.store.con.execute(
             "select id, action_id, kind, summary, state, results, fire_at from expectations order by created_at, id"):
@@ -124,11 +131,11 @@ def _skillgate(args):
             print("skill not found", file=sys.stderr)
             return 1
         print(json.dumps({"skill": args.skill, "pins": len(G.seed(cfg, args.skill, d)),
-                          "file": G.pins_path(cfg, args.skill)}))
+                          "file": G.pins_path(cfg, args.skill, d)}))
     elif args.sg == "pins":
-        print(json.dumps(G.load_pins(cfg, args.skill), indent=1))
+        print(json.dumps(G.load_pins(cfg, args.skill, d), indent=1))
     elif args.sg == "check":
-        checks = G.builtins() + (G.load_pins(cfg, args.skill) or [])
+        checks = G.builtins() + (G.load_pins(cfg, args.skill, d) or [])
         rows = [dict(id=c["id"], passed=G.run_check(c, d)[0], detail=G.run_check(c, d)[1]) for c in checks]
         print(json.dumps({"skill": args.skill, "dir": d, "passed": sum(1 for r in rows if r["passed"]),
                           "checks": len(rows), "failing": [r for r in rows if not r["passed"]]}, indent=1))
@@ -136,7 +143,7 @@ def _skillgate(args):
         if not args.check_id or not args.reason:
             print("unpin needs CHECK_ID and --reason", file=sys.stderr)
             return 2
-        ok = G.unpin(cfg, args.skill, args.check_id, args.reason)
+        ok = G.unpin(cfg, args.skill, args.check_id, args.reason, d)
         print(json.dumps({"unpinned": ok}))
         return 0 if ok else 1
     return 0

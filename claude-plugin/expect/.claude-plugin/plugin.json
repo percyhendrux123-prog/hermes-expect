@@ -1,7 +1,7 @@
 {
   "name": "axiom-expect",
   "displayName": "Expect",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Read-only outcome checks for selected Claude Code tool calls. Off by default; never makes permission decisions or sends anything.",
   "author": {
     "name": "Deploy Axiom"

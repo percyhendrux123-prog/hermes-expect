@@ -46,6 +46,9 @@ STATUS_SCHEMA = {
 }
 
 
+GATED_TOOLS = ("skill_manage", "write_file", "patch", "apply_patch")
+
+
 class Plugin:
     def __init__(self, ctx):
         self.ctx = ctx
@@ -60,7 +63,12 @@ class Plugin:
                 v = get(k, None)
                 if v is not None:
                     over[k] = v
-        cfg = load_config(over.get("settings_path"))
+        try:
+            cfg = load_config(over.get("settings_path"))
+        except (OSError, ValueError, TypeError) as exc:
+            # A broken settings file must not unload the plugin or switch the gate off.
+            log.warning("expect: settings file unusable, using defaults: %s", type(exc).__name__)
+            cfg = load_config(os.path.join(os.devnull, "none"))
         cfg.update({k: v for k, v in over.items() if k != "settings_path"})
         env = os.environ.get("EXPECT_ENABLED")
         if env is not None:
@@ -82,20 +90,23 @@ class Plugin:
             self._gates[home] = Gate(cfg, surfacer=KanbanSurfacer(cfg, allow_board=False))
         return self._gates[home]
 
-    # Skill-edit gate (A687). Independent of `enabled`; off only with "skillgate": false.
+    # Skill-edit gate. Independent of `enabled`; off only with "skillgate": false.
     def on_pre_tool_call(self, tool_name=None, args=None, **kw):
-        if tool_name != "skill_manage":
+        if tool_name not in GATED_TOOLS:
             return None
         try:
             if self._cfg().get("skillgate", True) is False:
                 return None
             self.gate().pre(tool_name, args or {}, **kw)
-        except Exception as exc:  # the gate must never break a turn
+        except Exception as exc:  # no snapshot means no rollback, so refuse the edit
             log.warning("expect.skillgate: snapshot failed: %s", exc)
+            return {"action": "block", "message": (
+                "skillgate could not take a snapshot of this skill (%s), so the edit was not run. "
+                "Fix the cause, or set \"skillgate\": false to edit without the gate." % type(exc).__name__)}
         return None
 
     def on_transform_tool_result(self, tool_name=None, args=None, result=None, **kw):
-        if tool_name != "skill_manage":
+        if tool_name not in GATED_TOOLS:
             return None
         try:
             if self._cfg().get("skillgate", True) is False:
@@ -115,7 +126,7 @@ class Plugin:
             if tool_name in ("expect", "expect_status"):
                 return None
             now = time.time()
-            # Anchor windows on the call's start, not its return (A686).
+            # Anchor windows on the call's start, not its return.
             started = now - float(duration_ms) / 1000.0 if duration_ms else None
             self.engine().record_tool_call(tool_name, args or {}, result, tool_call_id,
                                            task_id=os.environ.get("HERMES_KANBAN_TASK") or None,

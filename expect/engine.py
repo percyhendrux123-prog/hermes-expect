@@ -22,6 +22,7 @@ DEFAULTS = {
     "hosts": {},                    # name -> ssh target, Python and optional remote path overrides
     "job_probes": {},               # job_id -> [probe spec], e.g. a log_block on the job's own log
     "skip_jobs": [],
+    "reporter_jobs": [],            # job IDs whose PROBLEMS section quotes other jobs
     "fuzzy_command": None,          # argv of a LOCAL model judge; None = fuzzy probes stay unchecked
     "http_host_allowlist": [],      # exact owner-approved exceptions to the public-address check
     "probe_roots": [],               # no model-selected filesystem paths unless the owner opts in
@@ -60,6 +61,9 @@ def _stated_probe_allowed(spec):
     if not isinstance(spec, dict) or not isinstance(spec.get("type"), str):
         return False
     kind = spec["type"]
+    # A regular expression cannot be time-limited, so a model cannot supply one.
+    if isinstance(spec.get("expect"), dict) and spec["expect"].get("op") == "regex":
+        return False
     # Git remote helpers and AXL modules are not safe model-selected probes.
     return kind in P.PROBES and kind not in {"axl", "git_pushed"} and not (
         kind == "fuzzy" and "command" in spec
@@ -74,19 +78,23 @@ class Engine:
         self.remote_runner = remote_runner or self._ssh_run
 
     # ---- record -------------------------------------------------------------------------
-    def record_tool_call(self, tool_name, args, result, tool_call_id=None, task_id=None, now=None, started_at=None):
+    def record_tool_call(self, tool_name, args, result, tool_call_id=None, task_id=None, now=None, started_at=None,
+                         replay=False):
         """now = when the tool returned; started_at = when it was called (post_tool_call's duration_ms
         gives it). Windows are anchored on the start: a send that waits for its own readback has a
         row stamped before the tool returns."""
         now = time.time() if now is None else now
         started = float(started_at) if started_at else now
-        tcfg = dict(self.cfg, task_id=task_id, started_at=started)
+        tcfg = dict(self.cfg, task_id=task_id, started_at=started, replay=replay)
         n = 0
         if tool_name == "terminal":
             self._supersede_files((args or {}).get("command") or "", (args or {}).get("workdir"), now)
         for e in T.for_tool_call(tool_name, args, result, now, tcfg):
             aid = "tool:%s:%s" % (tool_name, tool_call_id or hashlib.sha1(
                 json.dumps(args, sort_keys=True, default=str).encode()).hexdigest()[:12] + ":%d" % int(now))
+            if tool_name == "terminal" and e["kind"] == "cron_changed":
+                host, _ = self._cron_change_route(e)
+                e["host"] = host
             if self.store.add(aid, e["kind"], e["summary"], e["probes"], e.get("deadline_s", 30),
                               source="template:" + tool_name, owner_task=e.get("owner_task") or task_id,
                               host=e.get("host"), now=now, max_wait_s=e.get("max_wait_s"),
@@ -113,11 +121,18 @@ class Engine:
             if not toks or toks[0] not in ("mv", "rm"):
                 continue
             srcs = [t for t in toks[1:] if not t.startswith("-")]
+            dest = None
             if toks[0] == "mv":
+                if len(srcs) == 2:
+                    dest = os.path.abspath(os.path.join(base, os.path.expanduser(srcs[-1])))
                 srcs = srcs[:-1]
             paths = {os.path.abspath(os.path.join(base, os.path.expanduser(t))) for t in srcs}
             for eid, path in pend:
-                if os.path.abspath(os.path.expanduser(path)) in paths:
+                source = os.path.abspath(os.path.expanduser(path))
+                if source in paths:
+                    if (dest and os.path.dirname(dest) == os.path.dirname(source)
+                            and P.is_sent_name(os.path.basename(source), os.path.basename(dest), allow_suffix=True)):
+                        continue  # The file probe still needs to verify the renamed draft's contents.
                     self.store.settle(eid, "match", [{"probe": {"type": "file", "path": path}, "ok": True,
                                                       "observed": {"superseded": toks[0]}, "expected": None,
                                                       "error": None}], now)
@@ -130,16 +145,17 @@ class Engine:
         """The agent states its own prediction (the `expect` tool). fire_at: the action is scheduled;
         nothing is judged before fire_at + deadline_s."""
         if not all(_stated_probe_allowed(probe) for probe in probes):
-            raise ValueError("invalid stated probe: Git/AXL probes are template-only and fuzzy commands come from owner settings")
+            raise ValueError("invalid stated probe: Git/AXL probes are template-only, fuzzy commands come from "
+                             "owner settings, and the regex operator is for owner settings only")
         aid = "agent:" + hashlib.sha1((action + json.dumps(probes, sort_keys=True)).encode()).hexdigest()[:16]
         return self.store.add(aid, "stated", action, probes, deadline_s, source="agent", owner_task=owner_task,
                               host=host, now=now, max_wait_s=max_wait_s, fire_at=fire_at)
 
     # ---- check --------------------------------------------------------------------------
-    def check_due(self, now=None, max_rounds=20):
+    def check_due(self, now=None, max_rounds=20, recheck_unavailable=True):
         total = None
         for _ in range(max_rounds):
-            stats = self._check_batch(now)
+            stats = self._check_batch(now, recheck_unavailable)
             if total is None:
                 total = stats
             else:
@@ -149,10 +165,18 @@ class Engine:
                 break
         return total
 
-    def _check_batch(self, now=None):
+    def _check_batch(self, now=None, recheck_unavailable=True):
         due = self.store.due(now)
         by_host = {}
         for e in due:
+            if e["kind"] == "cron_changed" and e["source"] in ("template:terminal", "replay"):
+                host, resolved = self._cron_change_route(e)
+                e["host"] = host
+                for p in e["probes"]:
+                    if p.get("type") == "cron_job":
+                        p["host_unresolved"] = not resolved
+                        if host:
+                            p["jobs"] = self.cfg["hosts"][host].get("jobs_path") or "~/.hermes/cron/jobs.json"
             by_host.setdefault(e.get("host") or "", []).append(e)
         now = time.time() if now is None else now
         stats = {"checked": 0, "probes": 0, "match": 0, "surprise": 0, "loud": 0, "unchecked": 0, "fuzzy_flag": 0,
@@ -171,8 +195,10 @@ class Engine:
                 try:
                     results = self.remote_runner(host, specs)
                 except Exception as exc:
-                    results = [P._res(False, "host reachable", error="ssh %s: %s" % (host, str(exc)[:160]))
-                               for _ in specs]
+                    error = "ssh %s: %s" % (host, str(exc)[:160])
+                    results = [P._unavailable("host reachable", "git probe host unreachable")
+                               if p.get("type") == "git_pushed" else P._res(False, "host reachable", error=error)
+                               for p in specs]
             else:
                 results, failed = [], set()
                 for eid, s in zip(index, specs):
@@ -188,19 +214,27 @@ class Engine:
                 per.setdefault(eid, []).append((spec, res))
             for e in items:
                 pairs = per.get(e["id"], [])
+                if e["kind"] == "cron_changed" and e["source"] in ("template:terminal", "replay"):
+                    pairs = [(p, P._unavailable("cron job state readable", "cron job probe unavailable"))
+                             if p.get("type") == "cron_job" and r.get("error") else (p, r) for p, r in pairs]
                 state = self.classify([r for _, r in pairs], [s for s, _ in pairs],
                                       self.cfg.get("fuzzy_surfaces", False))
                 stats["checked"] += 1
                 stats["probes"] += len(pairs)
                 brief = [dict(probe=_brief(s), **r) for s, r in pairs]
-                if state == "surprise" and now < (e.get("max_wait") or 0):
+                within_window = now < (e.get("max_wait") or 0)
+                attempts = int(e.get("attempts") or 0)
+                unchecked_git = state == "unchecked" and recheck_unavailable and any(
+                    s.get("type") == "git_pushed" and r.get("error") for s, r in pairs)
+                if (state == "surprise" and within_window) or (unchecked_git and (within_window or not attempts)):
                     # Inside the window: a delayed write may still land. Check again; surface only at max_wait.
-                    step = min(self.cfg.get("recheck_min_s", 30) * (2 ** int(e.get("attempts") or 0)),
+                    # If a git probe's first observation came after max_wait, allow one later read.
+                    step = min(self.cfg.get("recheck_min_s", 30) * (2 ** attempts),
                                self.cfg.get("recheck_max_s", 600))
-                    nxt = min(now + step, e["max_wait"])
+                    nxt = min(now + step, e["max_wait"]) if within_window else now + step
                     self.store.recheck(e["id"], nxt, brief, now)
                     stats["rechecked"] += 1
-                    _log(self.cfg, event="recheck", id=e["id"], kind=e["kind"], attempt=int(e.get("attempts") or 0) + 1,
+                    _log(self.cfg, event="recheck", id=e["id"], kind=e["kind"], attempt=attempts + 1,
                          next_check=round(nxt, 3), summary=e["summary"], host=host or None)
                     continue
                 stats[state] += 1
@@ -211,6 +245,20 @@ class Engine:
                     if self._surface(e, pairs):
                         stats["surfaced"] += 1
         return stats
+
+    def _cron_change_route(self, e):
+        probe = next((p for p in e["probes"] if p.get("type") == "cron_job"), {})
+        if probe.get("host_unresolved") or not probe.get("job_id"):
+            return None, False
+        host = e.get("host")
+        if not host or probe.get("host_from_history"):
+            seen = self.store.cron_hosts(probe["job_id"])
+            if len(seen) != 1:
+                return None, False
+            host = next(iter(seen))
+        if host and not (self.cfg.get("hosts", {}).get(host) or {}).get("ssh"):
+            return None, False
+        return host, True
 
     @staticmethod
     def _order(probes):
@@ -233,6 +281,11 @@ class Engine:
                                      ("cron_job", "jobs", "jobs_path"), ("axl", "kanban", "kanban_db")):
             if p.get("type") == kind and not p.get(field):
                 p[field] = paths.get(setting)
+        if p.get("type") == "cron_output" and p.get("reporter") is None:
+            if p.get("job_id") in (paths.get("reporter_jobs") or []):
+                p["reporter"] = True
+        if p.get("type") == "axl" and p.get("repo_roots") is None:
+            p["repo_roots"] = self.cfg.get("axl_repo_roots")
         return p
 
     @staticmethod
@@ -267,7 +320,11 @@ class Engine:
             return False
         target = self.cfg.get("surface_card") if self.cfg.get("shadow") else (e.get("owner_task") or self.cfg.get("surface_card"))
         body = render_surprise(e, pairs)
-        where = self.surfacer(target, body)
+        try:
+            where = self.surfacer(target, body)
+        except BaseException:
+            self.store.forget_surprise(sig)  # never delivered: the next one must not count as a repeat
+            raise
         self.store.mark_surfaced(sig, where or "none")
         _log(self.cfg, event="surfaced", id=e["id"], sig=sig, to=where)
         return bool(where)

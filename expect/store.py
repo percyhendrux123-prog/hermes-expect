@@ -40,7 +40,7 @@ create table if not exists surprises (
 create table if not exists cursors (name text primary key, value text not null);
 """
 
-# Columns added after 0.1.0 (A686 settle window). Older stores get them by ALTER TABLE.
+# Columns added after 0.1.0 (settle window). Older stores get them by ALTER TABLE.
 _NEW_COLS = (("not_before", "real"), ("max_wait", "real"), ("next_check", "real"),
              ("attempts", "integer not null default 0"), ("fire_at", "real"))
 _COLS = ["id", "action_id", "kind", "source", "summary", "owner_task", "host", "created_at", "deadline", "probes",
@@ -135,6 +135,15 @@ class Store:
         return out
 
     @_locked
+    def cron_hosts(self, job_id):
+        """Hosts observed for an exact job id in polled cron_run action ids; None = local."""
+        rows = self.con.execute(
+            "select action_id, host from expectations where kind='cron_run'"
+            " and action_id >= 'cron:' and action_id < 'cron;' and action_id like ?",
+            ("cron:%:" + job_id + ":%",))
+        return {host for action_id, host in rows if action_id.split(":")[-2] == job_id}
+
+    @_locked
     def settle(self, eid, state, results, now=None):
         with self.con:
             self.con.execute("update expectations set state=?, results=?, checked_at=? where id=?",
@@ -152,6 +161,11 @@ class Store:
             self.con.execute("insert into surprises(sig,first_at,last_at,count,expectation_id) values(?,?,?,1,?)",
                              (sig, now, now, eid))
             return 1
+
+    @_locked
+    def forget_surprise(self, sig):
+        with self.con:
+            self.con.execute("delete from surprises where sig=?", (sig,))
 
     @_locked
     def mark_surfaced(self, sig, where):

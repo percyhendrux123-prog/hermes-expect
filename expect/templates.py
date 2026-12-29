@@ -3,7 +3,7 @@
 Each template returns a list of Expectation dicts:
     {"kind", "summary", "probes": [spec...], "deadline_s", "max_wait_s"?, "not_before"?, "fire_at"?, "host"?}
 
-Window (A686): deadline_s is the settle time (first check), max_wait_s the latest check. A hard
+Window: deadline_s is the settle time (first check), max_wait_s the latest check. A hard
 probe that fails before max_wait is rechecked, not surfaced: delayed writes are not failures.
 Time windows inside probes are anchored on the tool-call START (cfg["started_at"]) minus a small
 skew, because a send that waits for its own readback has a row stamped before the tool returns.
@@ -17,12 +17,15 @@ import json
 import os
 import re
 import shlex
+import subprocess
 from datetime import datetime
 
-from .probes import home_path, open_confined
+from .probes import home_path, open_confined, push_address
 
 DEFAULT_SKIP_PREFIXES = ("/tmp/", "/private/tmp/", "/var/folders/")
 _HEX12 = re.compile(r"\b[0-9a-f]{12}\b")
+_CRON_CHANGE = re.compile(r"\bhermes\s+cron\s+(create|add|edit|update|resume)\b")
+_CRON_ACTIONS = {"create", "add", "edit", "update", "resume"}
 
 
 def _is_scratch(path, skip_prefixes, defaults=True):
@@ -77,8 +80,9 @@ def patch(args, result, now, cfg):
 
 
 def _cd_prefix(cmd, workdir):
-    m = re.match(r"^\s*cd\s+([^;&|]+?)\s*(&&|;)", cmd)
-    if m:
+    # One blank then one greedy run: overlapping blank patterns here took seconds per thousand characters.
+    m = re.match(r"^\s*cd\s([^;&|]*)(?:&&|;)", cmd)
+    if m and m.group(1).strip():
         return os.path.expanduser(m.group(1).strip().strip("'\""))
     return workdir
 
@@ -137,12 +141,67 @@ def _send_segments(cmd):
     return out
 
 
-def _host_for(seg, cfg):
-    for name, h in (cfg.get("hosts") or {}).items():
-        target = (h or {}).get("ssh") or ""
-        if target and target in seg:
-            return name
-    return None
+def _command_segments(cmd):
+    lexer = shlex.shlex(cmd, posix=True, punctuation_chars=";&|\n()")
+    lexer.whitespace = " \t\r"
+    lexer.whitespace_split = True
+    try:
+        tokens = list(lexer)
+    except ValueError:
+        return []
+    segments = [[]]
+    for token in tokens:
+        if token and not token.strip(";&|\n()"):
+            segments.append([])
+        else:
+            segments[-1].append(token)
+    commands = []
+    for toks in segments:
+        while toks and (re.match(r"^\w+=", toks[0]) or toks[0] in ("env", "command", "exec", "sudo")):
+            toks = toks[1:]
+        if toks:
+            commands.append([os.path.basename(toks[0]), *toks[1:]])
+    return commands
+
+
+def _ssh_host(toks, cfg):
+    """Only reuse a configured SSH endpoint when no option changes where it connects."""
+    i = 1
+    while i < len(toks) and toks[i].startswith("-"):
+        option = toks[i]
+        i += 1
+        if option == "--":
+            break
+        if option in ("-T", "-t", "-q", "-v", "-vv", "-vvv"):
+            continue
+        if option == "-o" and i < len(toks) and re.fullmatch(
+                r"(?:BatchMode|ConnectTimeout|LogLevel)=[\w-]+", toks[i], re.I):
+            i += 1
+            continue
+        return None
+    if i >= len(toks):
+        return None
+    # OpenSSH can also accept options after the destination. Don't reuse the configured
+    # endpoint if a trailing option (e.g. -p) could make this a different connection.
+    if i + 1 < len(toks) and toks[i + 1].startswith("-"):
+        return None
+    matches = [name for name, h in (cfg.get("hosts") or {}).items() if h.get("ssh") == toks[i]]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _cron_route(commands, cfg):
+    routes = set()
+    for toks in commands:
+        if toks[0] == "hermes" and len(toks) >= 3 and toks[1] == "cron" and toks[2] in _CRON_ACTIONS:
+            routes.add((False, None))
+        elif toks[0] not in _READERS and _CRON_CHANGE.search(" ".join(toks[1:])):
+            if toks[0] == "ssh":
+                routes.add((True, _ssh_host(toks, cfg)))
+            elif re.search(r"\bssh\b", " ".join(toks[1:])):
+                routes.add((True, None))  # wrapped SSH; do not fall back to local/history
+    if len(routes) == 1:
+        return routes.pop()
+    return (True, None) if routes else None
 
 
 def _imsg_expectations(cmd, result, now, cfg):
@@ -162,11 +221,13 @@ def _imsg_expectations(cmd, result, now, cfg):
     where, seg = segs[0]
     host = None
     if where == "ssh":
-        host = _host_for(seg, cfg)
+        commands = _command_segments(seg)
+        host = _ssh_host(commands[0], cfg) if commands and commands[0][0] == "ssh" else None
         if not host:
             return []      # a send on a machine we have no read path to: stay silent, never guess
     start = float(cfg.get("started_at") or now)
     skew = float(cfg.get("clock_skew_s", 30))
+    since = start - max(15, skew)  # the sender/remote clock can stamp the row before the tool call
     settle, max_wait = 120, 900
     m = re.search(r"--chat-id\s+(\d+)", seg)
     chat = sent_chats[0] if sent_chats else (m.group(1) if m else None)
@@ -175,12 +236,12 @@ def _imsg_expectations(cmd, result, now, cfg):
     elif ok_rows:
         probes = [{"type": "imsg_row", "rowid": int(r)} for r in dict.fromkeys(ok_rows)]
     else:
-        probes = [{"type": "imsg_since", "since": start - skew, "until": start + max_wait + skew}]
+        probes = [{"type": "imsg_since", "since": since, "until": start + max_wait + skew}]
         if chat:
             probes[0]["chat_id"] = int(chat)
     return [{"kind": "imsg_sent", "summary": "iMessage send" + (" chat %s" % chat if chat else "") +
              (" on " + host if host else " from this Mac"), "deadline_s": settle, "max_wait_s": max_wait,
-             "not_before": start - skew, "host": host, "probes": probes}]
+             "not_before": since, "host": host, "probes": probes}]
 
 
 def _script_path(name):
@@ -243,12 +304,14 @@ def terminal(args, result, now, cfg):
     out = []
     if _failed_result(result):
         return out
-    workdir = _cd_prefix(cmd, args.get("workdir"))
-    if re.search(r"\bgit\s+(-C\s+\S+\s+)?push\b", cmd) and workdir:
-        m = re.search(r"\bgit\s+-C\s+(\S+)\s+push", cmd)
-        repo = os.path.expanduser(m.group(1)) if m else workdir
+    commands = _command_segments(cmd) if re.search(r"\b(?:git|hermes)\b", cmd) else []
+    succeeded = _exit_code(result) in (None, 0)
+    push_probes = (_git_push_probes(commands, args.get("workdir"), _output(result), cfg.get("replay"))
+                   if succeeded else [])
+    if push_probes:
+        repo = push_probes[0]["repo"]
         out.append({"kind": "git_pushed", "summary": "git push in " + os.path.basename(repo.rstrip("/")),
-                    "deadline_s": 60, "max_wait_s": 300, "probes": [{"type": "git_pushed", "repo": repo}]})
+                    "deadline_s": 60, "max_wait_s": 300, "probes": push_probes})
     out.extend(_imsg_expectations(cmd, result, now, cfg))
     if re.search(r"\bnetlify\s+deploy\b.*--prod", cmd):
         m = re.search(r"(?:Website URL|Deployed to production URL|Production URL):\s*(https://[^\s\"'\\]+)",
@@ -256,18 +319,154 @@ def terminal(args, result, now, cfg):
         if m:
             out.append({"kind": "deployed", "summary": "netlify deploy --prod", "deadline_s": 60, "max_wait_s": 600,
                         "probes": [{"type": "http", "url": m.group(1), "status": 200}]})
-    if re.search(r"\bhermes\s+cron\s+(create|add|edit|update|resume)\b", cmd):
+    route = _cron_route(commands, cfg) if succeeded and _CRON_CHANGE.search(cmd) else None
+    if route is not None:
         ids = _HEX12.findall(_text(result)) or _HEX12.findall(cmd)
+        over_ssh, host = route
         if ids:
+            probe = {"type": "cron_job", "job_id": ids[0], "jobs": cfg.get("jobs_path")}
+            if over_ssh and not host:
+                probe["host_unresolved"] = True
+            if not over_ssh:
+                probe["host_from_history"] = True
             out.append({"kind": "cron_changed", "summary": "cron job " + ids[0] + " changed", "deadline_s": 30,
-                        "max_wait_s": 120,
-                        "probes": [{"type": "cron_job", "job_id": ids[0], "jobs": cfg.get("jobs_path")}]})
+                        "max_wait_s": 120, "host": host, "probes": [probe]})
         sm = re.search(r"--script[=\s]+(\S+)", cmd)
-        if sm and re.search(r"\bcron\s+(create|add)\b", cmd) and not re.search(r"^\s*ssh\b", cmd):
+        if sm and re.search(r"\bcron\s+(create|add)\b", cmd) and not over_ssh:
             job = ids[0] if ids else _newest_job_for_script(sm.group(1).strip("'\""), cfg)
             if job:
                 out.extend(armed_send(job, sm.group(1).strip("'\""), result, now, cfg))
     return out
+
+
+def _git_push_probes(commands, workdir, output, replay):
+    def path(value, base=None):
+        expanded = os.path.expanduser(os.path.expandvars(value))
+        return expanded if os.path.isabs(expanded) else (os.path.join(base, expanded) if base else None)
+
+    base = path(workdir) if workdir else None
+    for i, toks in enumerate(commands):
+        if toks[0] == "cd" and len(toks) == 2:
+            base = path(toks[1], base)
+        if toks[:2] == ["git", "push"]:
+            repo, args = base, toks[2:]
+        elif toks[:2] == ["git", "-C"] and toks[3:4] == ["push"]:
+            repo, args = path(toks[2], base), toks[4:]
+        else:
+            continue
+        # The callback runs after the whole command. A later git command may have
+        # changed the push source, so do not snapshot a historical/wrong SHA.
+        capture = not replay and not any(t[0] == "git" for t in commands[i + 1:])
+        return _git_push_specs(repo, args, output, capture) if repo else []
+    return []
+
+
+_PUSH_FLAGS = {"--atomic", "--force", "--force-with-lease", "--force-if-includes", "--set-upstream",
+               "--no-verify", "--porcelain", "--progress", "--quiet", "--verbose"}
+
+
+def _reported_destination(output, dest):
+    """Only resolve shorthand when output proves a namespace, not from a later lookup."""
+    refs = set()
+    for line in output.splitlines():
+        porcelain = re.fullmatch(r"[ =*+]\t[^:\t]+:(refs/[^\t]+)\t.*", line)
+        created = re.fullmatch(r"\s*\*\s+\[new (branch|tag)\]\s+\S+\s+->\s+(\S+)\s*", line)
+        if porcelain and porcelain[1].split("/", 2)[-1] == dest:
+            refs.add(porcelain[1])
+        if created and created[2] == dest:
+            refs.add("refs/" + ("heads" if created[1] == "branch" else "tags") + "/" + dest)
+    return next(iter(refs)) if len(refs) == 1 else None
+
+
+def _git_push_specs(repo, args, output, capture):
+    positionals, options = [], True
+    for arg in args:
+        if options and arg == "--":
+            options = False
+        elif options and arg.startswith("-"):
+            if (arg in _PUSH_FLAGS or arg.startswith("--force-with-lease=") or
+                    re.fullmatch(r"-[ufqv]+", arg)):
+                continue
+            return []  # dry run, deletion, wildcard modes, or an option we cannot interpret
+        else:
+            positionals.append(arg)
+    remote = positionals[0] if positionals else None
+    if remote and not re.fullmatch(r"[\w./-]+", remote):
+        return []  # configured remote names only; never record a URL or credentials
+
+    def git(*argv):
+        r = subprocess.run(["git", "-C", repo, *argv], capture_output=True, text=True, timeout=3)
+        return r.stdout.strip() if not r.returncode else ""
+
+    def resolve(source, *mode):
+        return git("rev-parse", *mode, "--verify", "--end-of-options", source)
+
+    def setting(key):
+        return git("config", "--get", key)
+
+    refspecs = positionals[1:]
+    if any(not ref or ref.startswith(":") or "*" in ref or ref.endswith(":") for ref in refspecs):
+        return []
+    base = {"type": "git_pushed", "repo": repo, "sha": None}
+    if remote:
+        base["remote"] = remote
+    if not capture or re.search(r"\$(?:\w|\{)", repo):
+        return [base]
+
+    specs = []
+    try:
+        branch = git("symbolic-ref", "--quiet", "HEAD") if not refspecs else ""
+        branch_key = "branch." + branch.removeprefix("refs/heads/") if branch else None
+        upstream_remote = setting(branch_key + ".remote") if branch_key else None
+        if not remote:
+            configured = ((setting(branch_key + ".pushRemote") if branch_key else None)
+                          or setting("remote.pushDefault") or upstream_remote)
+            names = git("remote").splitlines()
+            remote = configured or (names[0] if len(names) == 1 else "origin")
+            if remote not in names:
+                return [base]
+            base["remote"] = remote
+        base["address"] = push_address(git("remote", "get-url", "--push", "--all", "--", remote))
+        remote_key = "remote." + remote
+        if git("config", "--bool", "--get", remote_key + ".mirror") == "true":
+            return [base]
+        mappings = (git("config", "--get-all", remote_key + ".push").splitlines()
+                    if not refspecs or any(":" not in r for r in refspecs) else [])
+        if any(not r or r.startswith(":") or "*" in r or r.endswith(":") for r in mappings):
+            return [base]  # cannot identify a single source for wildcard/matching modes
+        if not refspecs and not mappings:
+            mode = setting("push.default") or "simple"
+            if not branch_key or mode not in ("current", "simple", "upstream", "tracking"):
+                return [base]
+            dest = branch
+            if mode in ("upstream", "tracking"):
+                merges = git("config", "--get-all", branch_key + ".merge").splitlines()
+                if remote != upstream_remote or len(merges) != 1 or not merges[0].startswith("refs/"):
+                    return [base]
+                dest = merges[0]
+            sha = resolve("HEAD^{object}")
+            return [dict(base, ref=dest, sha=sha or None)]
+        for refspec in refspecs or mappings:
+            source, _, dest = refspec.lstrip("+").partition(":")
+            if not source or ":" in dest:
+                return [base]
+            if not dest:
+                full = resolve(source, "--symbolic-full-name")
+                if not full.startswith("refs/"):
+                    return [base]
+                dest = full
+                for mapping in mappings:
+                    left, _, right = mapping.lstrip("+").partition(":")
+                    if right and resolve(left, "--symbolic-full-name") == full:
+                        dest = right
+                        break
+            if not dest.startswith("refs/"):
+                dest = _reported_destination(output, dest)
+            sha = resolve(source + "^{object}") if dest else None
+            specs.append(dict(base, ref=dest, sha=sha or None))
+    except (OSError, subprocess.TimeoutExpired):
+        return [base]  # no trustworthy capture; do not try again with a later local HEAD
+    return specs
 
 
 def _newest_job_for_script(script, cfg):
@@ -333,16 +532,18 @@ def for_tool_call(tool_name, args, result, now, cfg):
 
 
 AGENT_RUN_QUESTION = "Does this report say the task was done?"
+STATUS_REPORT_JOBS = {"36444a091a22"}  # brief reader reports the current piles, not task completion
 
 
 def cron_run(job_id, output_path, run_ts, extra_probes=None, host=None, fuzzy_agent_runs=False):
     """A cron run already happened: its output must not show a failure, plus any probes the
     job registry adds for this job (e.g. its own log block). With fuzzy_agent_runs, an agent
     job's report is also read by the local model (local runs only)."""
-    probes = [{"type": "cron_output", "path": output_path}]
-    if fuzzy_agent_runs and not host:
+    probes = [{"type": "cron_output", "path": output_path, "job_id": job_id}]
+    if fuzzy_agent_runs and not host and job_id not in STATUS_REPORT_JOBS:
         try:
-            head = open(os.path.expanduser(output_path), errors="replace").read()
+            with open(os.path.expanduser(output_path), errors="replace") as f:
+                head = f.read()
         except OSError:
             head = ""
         if "## Response" in head:

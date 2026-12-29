@@ -9,26 +9,17 @@ A plugin for [Hermes Agent](https://hermes-agent.nousresearch.com) with two part
   afterwards. Later, a read-only checker looks. If the world matches, nothing happens. If it
   doesn't, you get one note saying what was expected and what was found.
 - **The skill-edit gate** protects the agent's own playbook. Hermes agents edit their skills
-  (their written procedures) as they learn. The gate keeps an edit only if it breaks no check
-  that passed before the edit. An edit that deletes or flips an established rule, or pushes a
-  skill over the size limit, is rolled back and the reason is recorded locally.
+  (their written procedures) as they learn. The gate watches edits made with `skill_manage`
+  and rolls back one that fails a check which passed before: a pinned rule line is gone or has
+  lost its never/always/only, a referenced file is missing, or `SKILL.md` grew past the size
+  limit. The reason is recorded locally.
 
-Stdlib-only Python. Expect's probes don't retry or change the action they check; the plugin
-does write local evidence and can post a board comment. Expect is off by default and runs
-in shadow mode when on. The skill-edit gate is on once the plugin is enabled in Hermes and
-can restore a skill to its pre-edit snapshot. Set `"skillgate": false` to turn the gate off.
-
-## Numbers so far
-
-Real counts from one production install, not a benchmark:
-
-- 61 unit tests, all passing.
-- Message-send checks: shadow mode raised 15 false flags. After the settle-window fix in
-  0.2.0, a replay of the same 15 commands raises 0: the 2 real sends now match exactly, and
-  the 13 that were only reads of the send script no longer predict anything.
-- Skill-edit gate, first live run: 2 real skill edits gated, 1 kept,
-  1 rolled back (a deliberate test edit that deleted a pinned rule; the skill was restored
-  byte for byte).
+Stdlib-only Python for macOS and Linux (CI is set up for 3.11 to 3.13). Expect's probes don't retry
+or change the action they check; the plugin does write local evidence and can post a board
+comment. Expect is off by default and runs in shadow mode when on. The skill-edit gate is on
+once the plugin is enabled in Hermes; it can restore a skill to its pre-edit snapshot, and it
+blocks a skill edit it cannot snapshot. Set `"skillgate": false` to turn the gate off. Read
+[Known limits](#known-limits) before relying on either part.
 
 ## Credit
 
@@ -58,11 +49,19 @@ write. In each case the action reported success and the world disagreed.
 2. **Check.** A scheduler pass (`python3 -m expect.cli tick`, run from a no-agent cron job)
    runs every probe whose deadline has passed. Deterministic probes run first and cost
    nothing. A small **local** model is used only for fuzzy questions ("does this report say
-   the task was done?"), and only if you configure one. No hosted model is ever called.
+   the task was done?"), and only if you configure one. The plugin calls no hosted model; the
+   judge is whatever command you set.
 3. **Stay quiet when it matches.** A match is logged and nothing else happens.
-4. **Surprise when it doesn't.** A mismatch, or a probe that can't run, becomes one comment
+4. **Surprise when it doesn't.** A mismatch, or an unexpected error in a probe, becomes one comment
    on a kanban card: what was expected, what was observed, and the evidence. The same
    surprise again (same check, same observation) is counted, not re-posted.
+
+Some checks cannot give a verdict: a cleaned scratch file, an unverified cron host, or an
+unavailable Git read is `unchecked`, not a surprise. Git read errors schedule another check
+of the remote, never another push. A missing original file can still match when a sibling
+named `-SENT` or `-SENT-…` has the same SHA-256. If the draft was edited before the rename,
+an exact `-SENT` sibling can also match as superseded when its modification time is more
+than two seconds after the action and `superseded_ok` isn't disabled.
 
 Expect never retries, resends or fixes anything. It only looks.
 
@@ -71,12 +70,12 @@ Expect never retries, resends or fixes anything. It only looks.
 | Action | Prediction (probes) |
 |---|---|
 | `write_file` outside scratch/temp | the file exists with the exact content written (a later write that replaced it on purpose is fine) |
-| `patch` | the file contains the new text |
+| `patch` | the file contains the first line of the new text (200 characters at most) |
 | `terminal`: `git push` | the remote branch head equals the local HEAD (`git ls-remote`) |
 | `terminal`: `imsg send` / guarded send | every outgoing Messages row since the send is sent (`is_sent=1` and delivered or no error) |
 | `terminal`: `netlify deploy --prod` | the production URL answers 200 |
 | `terminal`: `hermes cron create/edit/resume`, `cronjob_manage` | the job exists and is enabled (or paused, if that was the action) |
-| `kanban_complete` | the card is done, and its AXL note checks GREEN (uses the AXL done-gate's own checker, if installed) |
+| `kanban_complete` | the card is done and, if you set `axl_checker`, its AXL note checks GREEN (uses the AXL done-gate's own checker) |
 | every cron run (polled, local or remote host) | the run's output shows no failure, and any job-specific probe you register passes (for example: the job's own log block for that run has `rc=0` and no traceback) |
 | every card completed by any process (polled) | same as `kanban_complete` |
 
@@ -84,7 +83,7 @@ Actions it doesn't recognise get no prediction. Silence, never a guess.
 
 ## Probe types
 
-Probe SQL must be a single `SELECT`. Built-in and owner-configured SQLite probes open
+Probe SQL must be a single `SELECT` (or `WITH ... SELECT`). Built-in and owner-configured SQLite probes open
 the database `mode=ro` (or `immutable=1` as a fallback). SQLite may use journal or WAL
 sidecars in `mode=ro`. For model-selected paths, Expect reads a bounded in-memory snapshot
 instead. It requires a stable, sidecar-free rollback-mode database of at most 32 MiB, and
@@ -96,14 +95,14 @@ a Python/SQLite build with `Connection.deserialize`.
 | `imsg_row` | one Messages row (by GUID or row id) left the machine |
 | `imsg_since` | every outgoing Messages row in a time window is sent |
 | `http` | GET returns a status and optionally contains a string |
-| `file` | exists, sha256, contains, modified after |
+| `file` | exists, sha256, contains, modified after; a missing outbox draft can match its `-SENT` sibling by content or as superseded by a later edit |
 | `cron_job` | a Hermes cron job exists, is enabled, ran after a time with a given status |
-| `cron_output` | one cron run's output file: `loud` if the scheduler already recorded a failure, a surprise if a script's output contains a traceback or exception while the run counted as ok |
+| `cron_output` | one cron run's output file: `loud` if the scheduler recorded a failure, a surprise if a script's output contains a traceback or exception while the run counted as ok; flagged reporters can quote other jobs under `PROBLEMS` |
 | `log_block` | a wrapper log of the form `<time> [step ]rc=<n> lines=<m>`: every block for this run has `rc=0` and no forbidden line; no block at all is also a mismatch |
 | `process` | a process matching a pattern is (or isn't) running |
 | `kanban` | a field on a card |
 | `kv_key` | a key exists in a key/value table |
-| `git_pushed` | local HEAD is on the remote |
+| `git_pushed` | a captured SHA is the tip of the pushed remote ref; if no destination ref was captured, look for that SHA at an advertised ref on the named remote (or any configured remote if none was named) |
 | `axl` | an AXL/1 note checks GREEN with the AXL done-gate's checker |
 | `fuzzy` | a yes/no question about a text, answered by a local model command |
 
@@ -119,7 +118,7 @@ Nothing is installed on the remote machine.
 | `surprise` | a deterministic probe disagreed, or a probe couldn't run | once per distinct surprise |
 | `loud` | the action already reported its own failure (e.g. cron says "script failed") | no, it was already reported |
 | `fuzzy_flag` | only the local model disagreed | no (logged), unless `fuzzy_surfaces` is on |
-| `unchecked` | could not be judged on purpose (e.g. no local model configured) | no |
+| `unchecked` | no reliable verdict (e.g. no local model configured or Git remote unavailable) | no |
 
 ## Shadow mode
 
@@ -157,9 +156,15 @@ set `EXPECT_SETTINGS` for both. The plugin's `settings_path` and the checker's `
 (before the subcommand) can override it individually.
 
 Other settings include `surface_card`, `shadow`, `hosts` (SSH target, Python, cron output
-dir, per-job probes), `job_probes` (per local cron job), `fuzzy_command` (argv of a local judge, e.g.
+dir, per-job probes, optional `jobs_path` on that host), `job_probes` (per local cron job), `fuzzy_command` (argv of a local judge, e.g.
 `contrib/mlx_judge.py`), `fuzzy_agent_runs`, `fuzzy_surfaces`, `axl_gate_dir`,
-`axl_repo_roots`, `skip_prefixes`, `skip_jobs`.
+`axl_repo_roots`, `skip_prefixes`, `skip_jobs`, `reporter_jobs`.
+
+`axl_repo_roots` defaults to `["~/dev"]`; an explicit
+list replaces these defaults. `reporter_jobs` lists job IDs whose `PROBLEMS` section quotes
+other jobs' failures as bullet items or blockquotes. Scope it to the output source: top level
+for local jobs, or inside the named host's settings for remote jobs. The scheduler's own
+status and unquoted failures are still checked.
 
 ### Owner settings for model-stated probes
 
@@ -172,6 +177,9 @@ dir, per-job probes), `job_probes` (per local cron job), `fuzzy_command` (argv o
   Use `hosts.<name>.probe_roots` for SSH checks; local roots do not authorize remote reads.
   Built-in defaults and owner-configured probes are not subject to this setting. The cron
   arming template scans script text only under the profile's `scripts/` or an allowed root.
+  A model-selected file over 32 MiB is not read, a model-selected database query is stopped
+  after 10 seconds, and on Python 3.11+ a single value in it is capped (at about 1 MB, or the
+  database's own size if larger). A stated probe cannot use the `regex` operator.
 - `http_host_allowlist`: default `[]`. Exact ASCII host names or IP literals (no scheme,
   port, brackets, or wildcard; case and trailing DNS dot ignored) that the owner trusts even if DNS returns a
   non-public address. The exception applies on local and configured SSH checkers. All
@@ -179,8 +187,8 @@ dir, per-job probes), `job_probes` (per local cron job), `fuzzy_command` (argv o
   cannot redirect to a different hostname. This also covers the Netlify terminal template
   because it obtains its URL from tool output. HTTP probes supplied by the owner in
   `job_probes` or an explicit replay fixture retain normal `urllib` behavior.
-  Guarded HTTP checks share a timeout budget across addresses and redirects; OS DNS and
-  individual response reads can still block until the resolver or socket returns.
+  Guarded HTTP checks have one time limit (`timeout_s`, at most 30 seconds) across connecting,
+  redirects and reading; only the operating system's DNS lookup can outlast it.
 
 SSH checks without path overrides resolve Hermes defaults on the remote host, not the
 machine running the checker. If the remote Python cannot import `hermes_constants`, set
@@ -214,6 +222,14 @@ uses a temporary store and never surfaces anything. Explicit probe specs in a re
 are trusted operator input and can read files or request URLs; don't replay untrusted files.
 Keep real replay fixtures out of this repo: they describe real systems.
 
+Historical Git replay requires an explicit `git_pushed` probe with the full `sha` from
+action-time evidence and the `remote`/fully qualified `ref` (such as `refs/heads/main`) if
+known. A raw tool-call row or an older probe without the SHA is unchecked, rather than
+re-reading the current branch as history. Use a full destination ref or `git push --porcelain`
+when recording a shorthand refspec whose namespace the standard push output doesn't identify.
+For a historical cron output probe, include the `job_id` for `reporter_jobs` to apply, or
+set `reporter: true` on the probe if it is known to be a report.
+
 ## How it fits with neighbouring plugins
 
 - **AXL done-gate** (a separate plugin, not in this repo) refuses a card completion whose note doesn't check GREEN. Expect reuses
@@ -243,7 +259,7 @@ Keep real replay fixtures out of this repo: they describe real systems.
   addresses are refused unless the owner explicitly allows the host. Git probes run
   local `git` and may contact configured remotes using `git ls-remote`; process probes run `pgrep`.
   Opt-in SSH checks send probe code and inputs to the configured host's Python. An optional local
-  judge command receives its input on stdin. The plugin starts no persistent background worker;
+  judge command receives its input on stdin and is stopped after 300 seconds at most. The plugin starts no persistent background worker;
   run the checker separately if you want scheduled checks. No built-in telemetry or credential store.
 - **Writes.** Under `<profile-home>/plugin-data/expect/` by default: `expect.db` stores probes and results,
   `events.jsonl` logs checks, and `outbox.md` holds notices not posted to Kanban. Probe data and
@@ -260,17 +276,68 @@ Keep real replay fixtures out of this repo: they describe real systems.
   skills tree; an explicit `skillgate_roots` bypasses the private resolver. Changes to Hermes's private resolver
   or the cron/Kanban read-only data formats can affect these checks.
 
-## Not covered
+## Known limits
 
+**Both parts**
+
+- The agent runs as the same user as the plugin. It can edit the settings, `expect.db` and the
+  pin files, run `skillgate unpin`, turn either part off, or move or remove a file to settle
+  its check. This records mistakes; it is not a boundary against an agent working around it.
+- A settings file that cannot be read is replaced by the defaults for the live plugin (the gate
+  stays on, probe folders are empty). The `tick` command fails on it.
+- Recording and surfacing are best effort. A hook error or a Hermes hook time limit means no
+  record. A notice that can be written neither to the board nor to the outbox is lost; the next
+  identical surprise is reported again.
+
+**Expect**
+
+- It checks after the fact and never blocks an action. Actions it does not recognise get no
+  prediction, and templates match command text and tool output: a send done by a script the
+  patterns don't name gets none, and output that only looks like a send or push can create a
+  check that then fails.
+- Probes check state at the deadline. Something that went wrong and was then fixed before the
+  deadline looks fine.
+- Template checks are not limited by `probe_roots`. They run on the checker's machine as the
+  checker's user. If the agent's terminal or files live in a container or a remote backend, the
+  checker looks at the wrong machine. A relative `write_file` or `patch` path is resolved from
+  the checker's working directory.
+- With `tools` on, a stated probe can send data in an HTTP URL to any public host, put values
+  from files under `probe_roots` or from kanban cards into a notice, and count processes by
+  pattern. `probe_roots` does not limit the `process` or `kanban` probes.
+- Notices quote probe text, paths and observed values. Treat them as data, not instructions.
+- One `tick` has no overall time limit, DNS lookups have none, and two ticks running at once
+  are not locked against each other.
 - A local 1.7B model (Qwen3-1.7B, 4-bit) did not judge free-text agent reports reliably in
   our own test (it doubted a successful post that mentioned one unconfirmed check, and
   answered "no" to "[SILENT]"). That is why fuzzy-only disagreement is logged and not
   surfaced by default, and why `[SILENT]` and empty reports count as done without asking.
-- Templates are pattern-based. A send done by a script the patterns don't name gets no
-  prediction unless the agent states one or a per-job probe is registered.
-- Probes check state at the deadline. Something that went wrong and was then fixed before
-  the deadline looks fine.
-- An unreachable remote host is one surprise per distinct error, not a health monitor.
+- `git_pushed` contacts the remote from outside the repository, so an SSH command, credential helper
+  or proxy set in that repository's own config is not used. A remote that needs one, one that can't be
+  reached, one whose address changed after the push, and one on a transport other than a local folder,
+  `git`, `http(s)` or `ssh` are reported as unchecked. An SSH `Host` alias or your user-level git
+  config works. The push is recorded with a fingerprint of the remote's address, never the address.
+- For checks that run on another machine over SSH, a machine that can't be reached is one surprise per
+  distinct error, not a health monitor. An SSH
+  host on Python older than 3.11 has no cap on the size of a single database value.
+
+**Skill-edit gate**
+
+- It sees `skill_manage`, and `write_file` and `patch` with a full path into a skill folder. A skill
+  changed with a relative path, a terminal command, a script, another plugin or an editor is not
+  checked. To close that, make the skills folder read-only for the user the agent runs as. `delete` is not gated, and a skill that
+  is deleted and created again gets new pins.
+- If the version before an edit can't be put back, the tool result and the notice say so and name the
+  folders. Two skills with the same folder name have separate pins; the `skillgate` commands on the bare
+  name use the one Hermes finds first.
+- The rule check reads words, not meaning, and knows a fixed list of English phrases. New text that
+  suspends a rule also counts inside a code block or a comment, because the agent reads it there too: an
+  example that quotes "Rule 11 is suspended." is rolled back. Code inside a quoted (`>`) block counts as
+  visible text. It pins rule-shaped bullets in `SKILL.md`
+  (30 at most); rules written as prose or kept in other files are not pinned. New text that takes a
+  rule away without naming it or using its words ("payments are exempt", outside a rules section),
+  or in another language, is kept. It reads the first 200,000 characters of a file.
+- If the check after an edit fails with an error, or Hermes drops the hook for running too
+  long, the edit stays and only the Hermes log says so.
 
 ## Tests
 
@@ -320,9 +387,10 @@ cp LICENSE claude-plugin/expect/LICENSE
 
 A skill edit is kept only if it breaks nothing that passed before (after GUARD, see Credit above).
 
-- `pre_tool_call` on `skill_manage` (create, patch, edit, write_file, remove_file): snapshot each
+- `pre_tool_call` on `skill_manage` (create, patch, edit, write_file, remove_file), and on
+  `write_file` and `patch` when the file is inside a skill folder: snapshot each
   named skill to `<profile-home>/plugin-data/expect/skillgate/snapshots/` by default
-  (outside the skills tree; last 60 kept).
+  (outside the skills tree; last 60 kept). If the snapshot cannot be taken, the edit is blocked.
 - `transform_tool_result`: run the check set on the snapshot and on the edited skill.
   A check that passed before and fails now is a **regression**; failed before and passes now is a
   **gain**. Any regression restores the snapshot (a batch call is rolled back as a whole), moves the
@@ -336,8 +404,12 @@ A skill edit is kept only if it breaks nothing that passed before (after GUARD, 
   gated edit: each rule-shaped bullet (never/always/must/only, or any bullet under a rules/pitfalls
   heading) becomes a `rule` check (its marker plus 2 of 3 anchor words on one line, so rewording
   passes and deletion or a flipped rule fails), and each Expect `match` on a file in the skill
-  becomes a `contains` check. Deterministic; no model call.
-- Every decision is one line in `skillgate/log.jsonl`.
+  becomes a `contains` check. A rule moved into a code block or an HTML comment counts as gone. In a
+  skill with rule pins, a new sentence in any of its Markdown files that suspends, waives or loosens
+  a rule ("rule 3 is optional", "unless urgent") fails `rule_override`; "never skip rule 3" does not.
+  Deterministic; no model call. If a pin file cannot be read, the
+  edit is judged against pins taken from the pre-edit skill and the file is left as it is.
+- Every decision is one line in `skillgate/log.jsonl` (skipped if the disk cannot take it).
 
 ```
 python3 -m expect.cli skillgate stats [--since-hours N]

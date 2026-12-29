@@ -6,6 +6,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 import conftest  # synthetic Hermes home for stdlib unittest
 
@@ -33,7 +34,13 @@ def chat_db(path, rows):
 
 class Tmp(unittest.TestCase):
     def setUp(self):
-        self.d = tempfile.mkdtemp(prefix="expect-test-")
+        directory = tempfile.TemporaryDirectory(prefix="expect-test-", dir=os.path.realpath("/tmp"))
+        self.addCleanup(directory.cleanup)
+        self.d = directory.name
+        # Durable fixture paths must not live under the configured scratch root.
+        env = patch.dict(os.environ, TMPDIR=self.p("ephemeral"))
+        env.start()
+        self.addCleanup(env.stop)
 
     def p(self, *a):
         return os.path.join(self.d, *a)
@@ -44,7 +51,9 @@ class Tmp(unittest.TestCase):
         base.update(over)
         cfg = load_config(self.p("none.json"), base)
         self.surfaced = []
-        return Engine(cfg, surfacer=lambda tid, body: self.surfaced.append((tid, body)) or "test")
+        eng = Engine(cfg, surfacer=lambda tid, body: self.surfaced.append((tid, body)) or "test")
+        self.addCleanup(eng.store.con.close)
+        return eng
 
 
 class ProbeTests(Tmp):
@@ -189,7 +198,8 @@ class TemplateTests(unittest.TestCase):
                                          '{"error": "denied"}', 0, {}), [])
 
     def test_terminal_patterns(self):
-        e = T.for_tool_call("terminal", {"command": "cd ~/dev/repo && git push origin main"}, "{}", 0, {})
+        with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, HOME=home):
+            e = T.for_tool_call("terminal", {"command": "cd ~/dev/repo && git push origin main"}, "{}", 0, {})
         self.assertEqual([x["kind"] for x in e], ["git_pushed"])
         sent = json.dumps({"output": '{"status":"sent","id":7}', "exit_code": 0})
         e = T.for_tool_call("terminal", {"command": "imsg send --chat-id 5 --text hi --json"}, sent, 100, {})
@@ -269,6 +279,7 @@ class EngineTests(Tmp):
             return [{"ok": True, "expected": 1, "observed": 1, "error": None} for _ in specs]
         cfg = load_config(self.p("none.json"), dict(store=self.p("r.db"), events=self.p("ev.jsonl")))
         eng = Engine(cfg, surfacer=lambda t, b: "x", remote_runner=runner)
+        self.addCleanup(eng.store.con.close)
         eng.record_stated("a", [{"type": "imsg_row", "guid": "g"}], 0, host="h1")
         eng.record_stated("b", [{"type": "imsg_row", "guid": "g2"}], 0, host="h1")
         self.assertEqual(eng.check_due(time.time() + 1)["match"], 2)
@@ -277,6 +288,7 @@ class EngineTests(Tmp):
         def broken(host, specs):
             raise RuntimeError("Connection timed out")
         eng2 = Engine(dict(cfg, store=self.p("r2.db")), surfacer=lambda t, b: "x", remote_runner=broken)
+        self.addCleanup(eng2.store.con.close)
         eng2.record_stated("c", [{"type": "imsg_row", "guid": "g"}], 0, host="h1")
         self.assertEqual(eng2.check_due(time.time() + 1)["surprise"], 1)
 
@@ -354,6 +366,11 @@ class PluginTests(Tmp):
 
             def register_hook(self, name, fn):
                 self.hooks[name] = fn
+                if name == "post_tool_call":
+                    def close_engine():
+                        for engine in fn.__self__._engines.values():
+                            engine.store.con.close()
+                    test.addCleanup(close_engine)
 
             def register_tool(self, name, toolset, schema, handler):
                 self.tools[name] = handler
@@ -377,7 +394,9 @@ class PluginTests(Tmp):
             mod.register(ctx)
             ctx.hooks["post_tool_call"](tool_name="write_file", args={"path": self.p("Desk", "a.md"), "content": "x"},
                                         result="{}", tool_call_id="c%d" % want)
-            n = Store(self.p("p.db")).con.execute("select count(*) from expectations").fetchone()[0]
+            db = Store(self.p("p.db"))
+            self.addCleanup(db.con.close)
+            n = db.con.execute("select count(*) from expectations").fetchone()[0]
             self.assertEqual(n, want)
 
     def test_tools_are_opt_in(self):
@@ -429,7 +448,7 @@ def _sent_result(chat=3, guid="0000AAAA-1111-4222-8333-444455556666", rowid=4018
 
 
 class WindowTests(Tmp):
-    """A686: settle window + recheck. Delayed or scheduled writes are not failed actions."""
+    """settle window + recheck. Delayed or scheduled writes are not failed actions."""
 
     def _chat(self, rows):
         db = self.p("chat.db")
@@ -611,7 +630,7 @@ class WindowTests(Tmp):
         f = self.p("Desk", "outbox", "note.txt")
         open(f, "w").write("x")
         eng.record_tool_call("write_file", {"path": f, "content": "x"}, "{}", "w1")
-        eng.record_tool_call("terminal", {"command": "cd %s && mv outbox/note.txt outbox/note-SENT.txt" % self.p("Desk")},
+        eng.record_tool_call("terminal", {"command": "cd %s && mv outbox/note.txt archive.txt" % self.p("Desk")},
                              '{"output": "", "exit_code": 0}', "t1")
         self.assertEqual(eng.store.con.execute("select state from expectations").fetchone()[0], "match")
 
@@ -626,6 +645,7 @@ class WindowTests(Tmp):
         con.commit()
         con.close()
         st = Store(path)
+        self.addCleanup(st.con.close)
         due = st.due(10)
         self.assertEqual((due[0]["id"], due[0]["max_wait"]), ("x_old", 1))   # legacy row: single check, as before
 
