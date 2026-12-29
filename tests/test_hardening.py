@@ -526,7 +526,7 @@ class RuleOverride(unittest.TestCase):
     def test_a_rule_hidden_from_the_reader_counts_as_gone(self):
         rule = "11. Never complete a live checkout payment; verify session creation only."
         for hidden in ("<!-- %s -->", "<!--\n%s\n-->", "```\n%s\n```", "~~~text\n%s\n~~~", "Example:\n\n    %s\n", "\n\t%s\n",
-                       "- Checkout example:\n\n    ```\n    %s\n    ```", "- a\n  ```\n## B\n```\n%s\n```", "- ```\n  %s\n  ```", "1. Example:\n\n        %s\n",
+                       "- Checkout example:\n\n    ```\n    %s\n    ```", "- a\n  ```\n## B\n```\n%s\n```", "- a\n  ```\n  x\n```\n%s\n```", "- ```\n  %s\n  ```", "1. Example:\n\n        %s\n",
                        "````\n```\n%s\n```\n````", "Text <!-- note\n%s\n--> more"):
             with self.subTest(hidden=hidden):
                 failed = self.judge(RULES.replace(rule, hidden % rule))

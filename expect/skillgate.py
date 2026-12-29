@@ -200,7 +200,7 @@ def _links(root):
                 folders = [(e.path, e.is_symlink()) for e in found if not e.name.startswith(".") and e.is_dir()]
         except OSError:
             continue
-        for path, linked in folders:
+        for path, linked in folders[:MAX_FOLDERS]:
             target = os.path.realpath(path)
             if linked:
                 yield path, target
@@ -332,17 +332,15 @@ def _visible(md):
     out, items = [], []  # items: the columns where the open list items' text starts
     fence, inside, comment, para = None, 0, False, False  # inside: the column of the list item a fence is in
     for n, raw in enumerate(lines):
+        text = raw.expandtabs(4)
+        if fence and text.strip() and len(text) - len(text.lstrip()) < inside:
+            fence = None  # back outside the list item, and so outside its code block, whatever this line is
         if fence:
             mark = _FENCE_END.match(raw)
-            text = raw.expandtabs(4)
             if mark and mark[1].startswith(fence):
                 fence = None
-                out.append("")
-                continue
-            if not text.strip() or len(text) - len(text.lstrip()) >= inside:
-                out.append("")
-                continue
-            fence = None  # back outside the list item, and so outside its code block
+            out.append("")
+            continue
         if comment:
             _, end, raw = raw.partition("-->")
             if not end:
